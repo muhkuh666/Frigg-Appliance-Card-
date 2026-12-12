@@ -1,0 +1,1015 @@
+/*
+ * Frigg Appliance Card – household appliances for Home Assistant
+ * Fridge & freezer temperatures, washer / dryer / dishwasher cycles,
+ * cycle-end detection, energy & cost, temperature alarms, daily chart.
+ * MIT © muhkuh666 – https://github.com/muhkuh666/Frigg-Appliance-Card
+ */
+const FRIGG_VERSION = "1.0.0";
+
+const TYPES = {
+  washer: { icon: "mdi:washing-machine", color: "#29b6f6", kind: "cycle", max_power: 2300, run_threshold: 5, finish_delay: 5, min_run: 3, done_hold: 120 },
+  dryer: { icon: "mdi:tumble-dryer", color: "#ffa726", kind: "cycle", max_power: 2800, run_threshold: 5, finish_delay: 5, min_run: 3, done_hold: 120 },
+  dishwasher: { icon: "mdi:dishwasher", color: "#26a69a", kind: "cycle", max_power: 2200, run_threshold: 5, finish_delay: 10, min_run: 5, done_hold: 120 },
+  fridge: { icon: "mdi:fridge-outline", color: "#4fc3f7", kind: "cool", max_power: 400, run_threshold: 15, temp_min: 0, temp_max: 8, alarm_delay: 15, door_delay: 2 },
+  freezer: { icon: "mdi:snowflake", color: "#7986cb", kind: "cool", max_power: 400, run_threshold: 15, temp_min: -35, temp_max: -15, alarm_delay: 20, door_delay: 2 },
+  fridge_freezer: { icon: "mdi:fridge", color: "#4dd0e1", kind: "cool", max_power: 700, run_threshold: 15, temp_min: 0, temp_max: 8, temp2_min: -35, temp2_max: -15, alarm_delay: 15, door_delay: 2 },
+  generic: { icon: "mdi:power-plug", color: "#ab47bc", kind: "cycle", max_power: 2000, run_threshold: 5, finish_delay: 2, min_run: 1, done_hold: 60 },
+};
+const TYPE_NAMES = {
+  washer: ["Waschmaschine", "Washing machine"], dryer: ["Trockner", "Dryer"], dishwasher: ["Geschirrspüler", "Dishwasher"],
+  fridge: ["Kühlschrank", "Fridge"], freezer: ["Gefrierschrank", "Freezer"], fridge_freezer: ["Kühl-/Gefrierkombi", "Fridge-freezer"],
+  generic: ["Sonstiges Gerät", "Other appliance"],
+};
+const isCool = (t) => (TYPES[t] || TYPES.generic).kind === "cool";
+
+const TXT = {
+  running: ["Läuft", "Running"], pause: ["Pause", "Paused"], done: ["Fertig", "Done"], standby: ["Standby", "Standby"],
+  off: ["Aus", "Off"], offline: ["Offline", "Offline"], cooling: ["Kühlt", "Cooling"], resting: ["Ruht", "Idle"],
+  door_open: ["Tür offen", "Door open"], too_warm: ["zu warm", "too warm"], too_cold: ["zu kalt", "too cold"],
+  power: ["Leistung", "Power"], current: ["Strom", "Current"], today: ["Heute", "Today"], run: ["Programm", "Cycle"],
+  last_run: ["Letzter Lauf", "Last cycle"], runs_today: ["Läufe heute", "Cycles today"], avg: ["Ø", "avg."],
+  compressor: ["Kompressor", "Compressor"], cycles: ["Takte heute", "Cycles today"], duty: ["Laufanteil", "Duty cycle"],
+  year: ["Hochrechnung", "Projection"], now: ["jetzt", "now"], dismiss: ["Tippen zum Quittieren", "Tap to dismiss"],
+  none: ["Noch keine Geräte – im Editor hinzufügen.", "No appliances yet – add them in the editor."],
+  title: ["Hausgeräte", "Appliances"], n_running: ["laufen", "running"], n_running1: ["läuft", "running"],
+  n_done: ["fertig", "done"], n_alarm: ["Alarm", "alarm"], since: ["seit", "since"], door: ["Tür", "Door"],
+  per_year: ["/Jahr", "/year"], run_energy: ["Verbrauch", "Consumption"], ended: ["fertig um", "finished"], est: ["Rest ≈", "left ≈"],
+};
+
+const COL = { ok: "#43a047", warn: "#fb8c00", alarm: "#e53935", done: "#66bb6a", pause: "#ffb300", muted: "var(--secondary-text-color)" };
+const A0 = 150, SWEEP = 240;
+
+/* ---------- helpers ---------- */
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const startOfDay = (t) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
+const BAD = ["unavailable", "unknown", "", undefined, null];
+
+function parsePt(e) {
+  let t;
+  if (e.lu != null) t = e.lu * 1000;
+  else if (e.lc != null) t = e.lc * 1000;
+  else t = Date.parse(e.last_updated || e.last_changed);
+  const raw = e.s !== undefined ? e.s : e.state;
+  return { t, v: parseFloat(raw), raw };
+}
+
+/** kWh from a step-held power series (W) between from and to */
+function integrate(pts, from, to) {
+  let e = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = i + 1 < pts.length ? pts[i + 1].t : to;
+    const s = Math.max(a.t, from), en = Math.min(b, to);
+    if (en > s && isFinite(a.v) && a.v > 0) e += a.v * (en - s);
+  }
+  return e / 3.6e9;
+}
+
+/** consumption of a total_increasing counter since `from` (handles resets) */
+function deltaSince(pts, from) {
+  let prev = null, sum = 0;
+  for (const p of pts) {
+    if (!isFinite(p.v)) continue;
+    if (p.t <= from) { prev = p.v; continue; }
+    if (prev == null) { prev = p.v; continue; }
+    const d = p.v - prev;
+    sum += d >= 0 ? d : p.v;
+    prev = p.v;
+  }
+  return sum;
+}
+
+/** on-segments where value > thr; segments separated by <= gap ms are merged */
+function segments(pts, thr, gap) {
+  const raw = [];
+  let cur = null;
+  for (const p of pts) {
+    const on = isFinite(p.v) && p.v > thr;
+    if (on && !cur) cur = { start: p.t, end: null };
+    else if (!on && cur) { cur.end = p.t; raw.push(cur); cur = null; }
+  }
+  if (cur) raw.push(cur);
+  const out = [];
+  for (const s of raw) {
+    const last = out[out.length - 1];
+    if (gap > 0 && last && last.end != null && s.start - last.end <= gap) last.end = s.end;
+    else out.push({ ...s });
+  }
+  return out;
+}
+
+function buckets(pts, from, to, n, mode) {
+  const out = new Array(n).fill(NaN);
+  const w = (to - from) / n;
+  let i = 0, held = NaN;
+  while (i < pts.length && pts[i].t <= from) { held = pts[i].v; i++; }
+  for (let b = 0; b < n; b++) {
+    const end = from + (b + 1) * w;
+    let val = held;
+    while (i < pts.length && pts[i].t < end) {
+      const v = pts[i].v;
+      if (mode === "max") val = isFinite(val) ? (isFinite(v) ? Math.max(val, v) : val) : v;
+      else val = v;
+      held = v;
+      i++;
+    }
+    out[b] = val;
+  }
+  return out;
+}
+
+function polar(cx, cy, r, a) { const rad = (a * Math.PI) / 180; return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)]; }
+function arc(cx, cy, r, a0, a1) {
+  if (a1 - a0 < 0.05) return "";
+  const [x0, y0] = polar(cx, cy, r, a0), [x1, y1] = polar(cx, cy, r, a1);
+  return `M${x0.toFixed(2)} ${y0.toFixed(2)} A${r} ${r} 0 ${a1 - a0 > 180 ? 1 : 0} 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
+}
+
+/* ---------- card ---------- */
+class FriggApplianceCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._hist = {};
+    this._histT = 0;
+    this._histVer = 0;
+    this._cfgVer = 0;
+    this._dismissVer = 0;
+    this._uid = "fr" + Math.random().toString(36).slice(2, 8);
+    this.shadowRoot.addEventListener("click", (e) => this._onClick(e));
+  }
+
+  static getConfigElement() { return document.createElement("frigg-appliance-card-editor"); }
+
+  static getStubConfig(hass) {
+    const S = hass?.states || {}, E = hass?.entities || {};
+    const fn = (id) => String(S[id]?.attributes?.friendly_name || id);
+    const unit = (id) => S[id]?.attributes?.unit_of_measurement;
+    const sensors = Object.keys(S).filter((id) => id.startsWith("sensor."));
+    const typeOf = (n) => {
+      const kuehl = /k(ü|ue)hl|fridge/i.test(n), gefr = /gefrier|freezer/i.test(n);
+      if (kuehl && gefr) return "fridge_freezer";
+      if (/sp(ü|ue)l|dishwasher/i.test(n)) return "dishwasher";
+      if (/trockner|dryer/i.test(n)) return "dryer";
+      if (/wasch|washer|washing/i.test(n)) return "washer";
+      if (gefr) return "freezer";
+      if (kuehl) return "fridge";
+      return null;
+    };
+    const temps = sensors.filter((id) => S[id].attributes.device_class === "temperature" || unit(id) === "°C");
+    const findTemp = (re, not) => temps.find((id) => re.test(fn(id)) && !(not && not.test(fn(id))));
+    const seen = new Set(), apps = [];
+    for (const id of sensors.filter((i) => unit(i) === "W")) {
+      const t = typeOf(fn(id));
+      if (!t) continue;
+      const dev = E[id]?.device_id || id;
+      if (seen.has(dev)) continue;
+      seen.add(dev);
+      const sib = (u) => sensors.find((s) => s !== id && E[s]?.device_id && E[s].device_id === E[id]?.device_id && u.includes(unit(s)));
+      const a = { name: fn(id).replace(/\s*(leistung|power|aktuell|current)\b.*$/i, "").trim() || fn(id), type: t, power: id };
+      const cur = sib(["A"]), en = sib(["kWh", "Wh"]);
+      if (cur) a.current = cur;
+      if (en) a.energy = en;
+      if (t === "fridge") { const x = findTemp(/k(ü|ue)hl|fridge/i, /gefrier|freezer/i); if (x) a.temperature = x; }
+      if (t === "freezer") { const x = findTemp(/gefrier|freezer/i); if (x) a.temperature = x; }
+      if (t === "fridge_freezer") {
+        const x = findTemp(/k(ü|ue)hl|fridge/i, /gefrier|freezer/i), y = findTemp(/gefrier|freezer/i);
+        if (x) a.temperature = x;
+        if (y) a.temperature_2 = y;
+      }
+      apps.push(a);
+      if (apps.length >= 6) break;
+    }
+    return { title: (hass?.language || "de").startsWith("de") ? "Hausgeräte" : "Appliances", price: 0.32, appliances: apps };
+  }
+
+  setConfig(config) {
+    if (!config) throw new Error("Invalid configuration");
+    this._config = { ...config, appliances: Array.isArray(config.appliances) ? config.appliances.filter(Boolean) : [] };
+    this._histT = 0;
+    this._cfgVer++;
+    this._maybeFetch();
+    this._schedule();
+  }
+
+  set hass(h) {
+    this._hass = h;
+    this._maybeFetch();
+    this._schedule();
+  }
+
+  connectedCallback() {
+    clearInterval(this._timer);
+    this._timer = setInterval(() => { this._maybeFetch(); this._schedule(); }, 20000);
+  }
+  disconnectedCallback() { clearInterval(this._timer); }
+
+  getCardSize() { return 1 + (this._config?.appliances?.length || 1) * 3; }
+  getGridOptions() { return { columns: 12, min_columns: 6 }; }
+
+  _lang() { const l = this._hass?.locale?.language || this._hass?.language || "de"; return l.startsWith("de") ? "de" : "en"; }
+  _loc() { return this._hass?.locale?.language || this._hass?.language || "de"; }
+  _t(k) { const o = TXT[k]; return o ? o[this._lang() === "de" ? 0 : 1] : k; }
+  _hours() { const h = Number(this._config?.history_hours) || 24; return Math.min(Math.max(h, 2), 168); }
+  _cfg(a) {
+    const base = TYPES[a.type] || TYPES.generic;
+    const out = { ...base };
+    for (const [k, v] of Object.entries(a)) if (v !== undefined && v !== null && v !== "") out[k] = v;
+    return out;
+  }
+  _ids() {
+    const s = new Set();
+    for (const a of this._config?.appliances || [])
+      for (const k of ["power", "current", "energy", "temperature", "temperature_2", "door"]) if (a[k]) s.add(a[k]);
+    return [...s];
+  }
+
+  async _maybeFetch() {
+    if (!this._hass || !this._config || this._fetching) return;
+    const now = Date.now();
+    if (now - this._histT < 60000) return;
+    const ids = this._ids().filter((id) => this._hass.states[id]);
+    if (!ids.length) return;
+    this._fetching = true;
+    const start = Math.min(startOfDay(now), now - this._hours() * 3600e3);
+    try {
+      const res = await this._hass.callWS({
+        type: "history/history_during_period",
+        start_time: new Date(start).toISOString(),
+        entity_ids: ids,
+        minimal_response: true,
+        no_attributes: true,
+        significant_changes_only: false,
+      });
+      const h = {};
+      for (const id of ids) h[id] = (res?.[id] || []).map(parsePt).filter((p) => isFinite(p.t)).sort((a, b) => a.t - b.t);
+      this._hist = h;
+      this._histStart = start;
+      this._histVer++;
+    } catch (e) {
+      console.warn("Frigg Appliance Card: history unavailable", e);
+    } finally {
+      this._histT = Date.now();
+      this._fetching = false;
+      this._schedule();
+    }
+  }
+
+  _series(id) {
+    if (!id) return [];
+    const pts = (this._hist[id] || []).slice();
+    const st = this._hass?.states?.[id];
+    if (st) {
+      const t = Date.parse(st.last_updated || st.last_changed);
+      const last = pts[pts.length - 1];
+      if (!last || t > last.t) pts.push({ t, v: parseFloat(st.state), raw: st.state });
+      else if (last.raw !== st.state) pts.push({ t: last.t + 1, v: parseFloat(st.state), raw: st.state });
+    }
+    return pts;
+  }
+
+  _price() {
+    const c = this._config, pe = c.price_entity && this._hass?.states?.[c.price_entity];
+    if (pe && isFinite(parseFloat(pe.state))) {
+      let p = parseFloat(pe.state);
+      const u = String(pe.attributes?.unit_of_measurement || "");
+      if (/ct|cent/i.test(u)) p /= 100;
+      return p;
+    }
+    const p = Number(c.price);
+    return isFinite(p) && c.price !== undefined && c.price !== "" ? p : 0.32;
+  }
+
+  /* ---- formatting ---- */
+  _n(v, d) { return Number(v).toLocaleString(this._loc(), { minimumFractionDigits: d, maximumFractionDigits: d }); }
+  _pw(w) {
+    if (!isFinite(w)) return ["–", "W"];
+    if (Math.abs(w) >= 1000) return [this._n(w / 1000, 2), "kW"];
+    return [this._n(w, Math.abs(w) < 10 ? 1 : 0), "W"];
+  }
+  _pws(w) { const [a, b] = this._pw(w); return `${a} ${b}`; }
+  _dur(ms) {
+    const m = Math.max(0, Math.round(ms / 60000));
+    if (m < 60) return `${m} min`;
+    return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")} h`;
+  }
+  _kwh(k) { return `${this._n(k, k < 10 ? 2 : 1)} kWh`; }
+  _eur(k) { return `${this._n(k * this._price(), 2)} ${this._config.currency || "€"}`; }
+  _clock(t) { return new Date(t).toLocaleTimeString(this._loc(), { hour: "2-digit", minute: "2-digit" }); }
+
+  _dismissKey(a) { return `frigg-dismiss:${a.power}`; }
+  _dismissed(a, end) {
+    try { return Number(localStorage.getItem(this._dismissKey(a))) === end; } catch (e) { return !!(this._dis && this._dis[a.power] === end); }
+  }
+
+  /* ---- analysis ---- */
+  _analyzeCycle(a, c, now) {
+    const st = this._hass.states[a.power];
+    const online = st && !BAD.includes(st.state);
+    const pw = this._series(a.power);
+    const p = online ? parseFloat(st.state) : NaN;
+    const gap = Number(c.finish_delay) * 60e3;
+    const minRun = Number(c.min_run) * 60e3;
+    const mid = startOfDay(now);
+    const segs = segments(pw, Number(c.run_threshold), gap).filter((s) => s.end == null || s.end - s.start >= minRun);
+    const last = segs[segs.length - 1];
+    let status = "off";
+    if (!online) status = "offline";
+    else if (last && last.end == null) status = "running";
+    else if (last && now - last.end < gap && last.end - last.start >= minRun) status = "pause";
+    else if (last && now - last.end < Number(c.done_hold) * 60e3 && !this._dismissed(a, last.end)) status = "done";
+    else status = p > 0.3 ? "standby" : "off";
+    const completed = segs.filter((s) => s.end != null && (!this._histStart || s.start > this._histStart + 1000));
+    const avg = completed.length ? completed.reduce((x, s) => x + (s.end - s.start), 0) / completed.length : null;
+    let todayE;
+    if (a.energy && this._hass.states[a.energy]) {
+      const ep = this._series(a.energy);
+      todayE = deltaSince(ep, mid);
+      if (/^wh$/i.test(this._hass.states[a.energy].attributes?.unit_of_measurement || "")) todayE /= 1000;
+    } else todayE = integrate(pw, mid, now);
+    const cst = a.current && this._hass.states[a.current];
+    return {
+      kind: "cycle", status, online, p, pw, segs, last,
+      runE: last ? integrate(pw, last.start, last.end ?? now) : 0,
+      runsToday: segs.filter((s) => (s.end ?? now) >= mid && s.start >= mid).length,
+      avg, todayE,
+      current: cst && !BAD.includes(cst.state) ? parseFloat(cst.state) : NaN,
+    };
+  }
+
+  _probe(id, min, max, delay, label, now) {
+    const st = id && this._hass.states[id];
+    if (!st || BAD.includes(st.state)) return { id, label, v: NaN, state: "offline", min, max };
+    const v = parseFloat(st.state);
+    const out = (x) => x < min || x > max;
+    let state = "ok", since = null;
+    if (out(v)) {
+      const pts = this._series(id);
+      since = pts.length ? pts[pts.length - 1].t : now;
+      for (let i = pts.length - 1; i >= 0; i--) {
+        if (!isFinite(pts[i].v) || !out(pts[i].v)) break;
+        since = pts[i].t;
+      }
+      state = now - since >= delay * 60e3 ? "alarm" : "warn";
+    }
+    return { id, label, v, state, since, min, max, dir: v > max ? "high" : v < min ? "low" : null, unit: st.attributes?.unit_of_measurement || "°C" };
+  }
+
+  _analyzeCool(a, c, now) {
+    const st = a.power && this._hass.states[a.power];
+    const online = st && !BAD.includes(st.state);
+    const pw = this._series(a.power);
+    const p = online ? parseFloat(st.state) : NaN;
+    const thr = Number(c.run_threshold);
+    const mid = startOfDay(now);
+    const segs = a.power ? segments(pw, thr, 0) : [];
+    const comp = online && p > thr;
+    let onToday = 0;
+    for (const s of segs) {
+      const e = s.end ?? now;
+      const o = Math.min(e, now) - Math.max(s.start, mid);
+      if (o > 0) onToday += o;
+    }
+    const probes = [];
+    const de = this._lang() === "de";
+    if (a.temperature) probes.push(this._probe(a.temperature, Number(c.temp_min), Number(c.temp_max), Number(c.alarm_delay),
+      a.temp_label || (a.type === "fridge_freezer" ? (de ? "Kühlteil" : "Fridge") : a.name || ""), now));
+    if (a.type === "fridge_freezer" && a.temperature_2) probes.push(this._probe(a.temperature_2, Number(c.temp2_min), Number(c.temp2_max), Number(c.alarm_delay),
+      a.temp2_label || (de ? "Gefrierteil" : "Freezer"), now));
+    let door = null;
+    const ds = a.door && this._hass.states[a.door];
+    if (ds && !BAD.includes(ds.state)) {
+      const open = ds.state === "on" || ds.state === "open";
+      const since = Date.parse(ds.last_changed);
+      door = { open, since, state: !open ? "ok" : now - since >= Number(c.door_delay) * 60e3 ? "alarm" : "warn" };
+    }
+    let todayE;
+    if (a.energy && this._hass.states[a.energy]) {
+      todayE = deltaSince(this._series(a.energy), mid);
+      if (/^wh$/i.test(this._hass.states[a.energy].attributes?.unit_of_measurement || "")) todayE /= 1000;
+    } else todayE = integrate(pw, mid, now);
+    const wStart = Math.max(this._histStart || now, now - this._hours() * 3600e3);
+    const span = now - wStart;
+    const yearE = span >= 6 * 3600e3 && pw.length ? (integrate(pw, wStart, now) / (span / 3600e3)) * 8760 : null;
+    const states = [...probes.map((x) => x.state), door?.state];
+    let status;
+    if (!online && !probes.some((x) => x.state !== "offline")) status = "offline";
+    else if (states.includes("alarm")) status = "alarm";
+    else if (states.includes("warn")) status = "warn";
+    else status = comp ? "cooling" : "resting";
+    const cst = a.current && this._hass.states[a.current];
+    return {
+      kind: "cool", status, online, p, pw, segs, comp, probes, door, todayE, yearE,
+      cycles: segs.filter((s) => s.start >= mid).length,
+      duty: now > mid ? onToday / (now - mid) : 0,
+      current: cst && !BAD.includes(cst.state) ? parseFloat(cst.state) : NaN,
+    };
+  }
+
+  /* ---- rendering ---- */
+  _schedule() {
+    if (this._pending) return;
+    this._pending = true;
+    Promise.resolve().then(() => { this._pending = false; this._render(); });
+  }
+
+  _sig(now) {
+    const S = this._hass.states;
+    const parts = this._ids().map((id) => (S[id] ? S[id].state + "|" + S[id].last_updated : "-"));
+    if (this._config.price_entity) parts.push(S[this._config.price_entity]?.state);
+    return parts.join(";") + `#${this._histVer}#${this._cfgVer}#${this._dismissVer}#${Math.floor(now / 20000)}#${this._lang()}`;
+  }
+
+  _render() {
+    if (!this._config || !this._hass) return;
+    const now = Date.now();
+    const sig = this._sig(now);
+    if (sig === this._lastSig) return;
+    this._lastSig = sig;
+    const c = this._config;
+    const apps = c.appliances;
+    const data = apps.map((a) => {
+      const cfg = this._cfg(a);
+      return { a, cfg, an: isCool(a.type) ? this._analyzeCool(a, cfg, now) : this._analyzeCycle(a, cfg, now) };
+    });
+    const cols = String(c.columns || "auto");
+    const gridCols = cols === "auto" ? "repeat(auto-fit, minmax(290px, 1fr))" : `repeat(${Math.max(1, parseInt(cols, 10) || 1)}, minmax(0, 1fr))`;
+    const showHeader = c.show_header !== false;
+    this.shadowRoot.innerHTML = `<style>${STYLE}</style>
+      <ha-card class="${c.compact ? "compact" : ""}">
+        ${showHeader ? this._header(data) : ""}
+        ${apps.length ? `<div class="grid" style="grid-template-columns:${gridCols}">${data.map((d, i) => this._tile(d, i, now)).join("")}</div>`
+          : `<div class="empty">${this._t("none")}</div>`}
+      </ha-card>`;
+  }
+
+  _header(data) {
+    const c = this._config;
+    let running = 0, done = 0, alarm = 0, kwh = 0;
+    for (const { an } of data) {
+      if (an.status === "running" || an.status === "pause") running++;
+      if (an.status === "done") done++;
+      if (an.status === "alarm") alarm++;
+      if (isFinite(an.todayE)) kwh += an.todayE;
+    }
+    const chips = [];
+    if (alarm) chips.push(`<span class="hchip alarm"><ha-icon icon="mdi:alert"></ha-icon>${alarm} ${this._t("n_alarm")}</span>`);
+    if (running) chips.push(`<span class="hchip run"><ha-icon icon="mdi:play-circle-outline"></ha-icon>${running} ${this._t(running === 1 ? "n_running1" : "n_running")}</span>`);
+    if (done) chips.push(`<span class="hchip done"><ha-icon icon="mdi:check-circle-outline"></ha-icon>${done} ${this._t("n_done")}</span>`);
+    if (c.show_summary !== false) {
+      chips.push(`<span class="hchip"><ha-icon icon="mdi:lightning-bolt"></ha-icon>${this._kwh(kwh)}${c.show_costs !== false ? ` · ${this._eur(kwh)}` : ""}</span>`);
+    }
+    return `<div class="hdr"><div class="ttl"><ha-icon icon="${esc(c.icon || "mdi:home-heart")}"></ha-icon><span>${esc(c.title ?? this._t("title"))}</span></div>
+      <div class="hchips">${chips.join("")}</div></div>`;
+  }
+
+  _statusInfo(an, cfg, now) {
+    const s = an.status;
+    const map = {
+      running: { col: "var(--ac)", txt: this._t("running") + (an.last ? ` · ${this._dur(now - an.last.start)}` : "") },
+      pause: { col: COL.pause, txt: this._t("pause") + (an.last ? ` · ${this._dur(now - an.last.start)}` : "") },
+      done: { col: COL.done, txt: `${this._t("done")} · ${an.last ? this._clock(an.last.end) : ""}` },
+      standby: { col: COL.muted, txt: this._t("standby") },
+      off: { col: COL.muted, txt: this._t("off") },
+      offline: { col: "#9e9e9e", txt: this._t("offline") },
+      cooling: { col: "var(--ac)", txt: this._t("cooling") },
+      resting: { col: COL.ok, txt: this._t("resting") },
+    };
+    if (s === "warn" || s === "alarm") {
+      const col = s === "alarm" ? COL.alarm : COL.warn;
+      if (an.door && an.door.state !== "ok") return { col, txt: `${this._t("door_open")} · ${this._dur(now - an.door.since)}` };
+      const pr = an.probes.find((x) => x.state === s);
+      return { col, txt: pr ? `${an.probes.length > 1 ? pr.label + " " : ""}${this._t(pr.dir === "high" ? "too_warm" : "too_cold")}${pr.since ? " · " + this._dur(now - pr.since) : ""}` : s };
+    }
+    return map[s] || { col: COL.muted, txt: s };
+  }
+
+  _tile({ a, cfg, an }, i, now) {
+    const c = this._config;
+    const color = a.color || cfg.color;
+    const si = this._statusInfo(an, cfg, now);
+    const active = ["running", "cooling"].includes(an.status);
+    const animDelay = `-${((now % 4000) / 1000).toFixed(2)}s`;
+    const iconAnim = an.kind === "cycle" ? (an.status === "running" ? "spin" : "") : an.comp ? "pulse" : "";
+    const name = a.name || TYPE_NAMES[a.type]?.[this._lang() === "de" ? 0 : 1] || a.power || "?";
+    const sub = [];
+    if (an.online && isFinite(an.p)) sub.push(this._pws(an.p));
+    if (c.show_current !== false && isFinite(an.current)) sub.push(`${this._n(an.current, 2)} A`);
+    const chipCls = an.status === "done" ? "chip done-chip" : "chip";
+    const chipTitle = an.status === "done" ? ` title="${this._t("dismiss")}"` : "";
+    return `<div class="tile s-${an.status}${active ? " active" : ""}" style="--ac:${esc(color)};--sc:${si.col}" data-entity="${esc(a.power || a.temperature || "")}">
+      <div class="top">
+        <div class="ico ${iconAnim}" style="animation-delay:${animDelay}"><ha-icon icon="${esc(a.icon || cfg.icon)}"></ha-icon></div>
+        <div class="nm"><div class="n">${esc(name)}</div><div class="sub">${sub.join(" · ") || "&nbsp;"}</div></div>
+        <div class="${chipCls}" data-i="${i}"${chipTitle}><span class="dot"></span>${esc(si.txt)}</div>
+      </div>
+      <div class="body">
+        <div class="gauges">${this._gauges(a, cfg, an, color)}</div>
+        <div class="stats">${this._stats(a, cfg, an, now)}</div>
+      </div>
+      ${c.show_chart !== false && a.power ? this._chart(a, cfg, an, now, color) : ""}
+    </div>`;
+  }
+
+  _gauges(a, cfg, an, color) {
+    if (an.kind === "cool" && an.probes.length) {
+      return an.probes.map((p) => {
+        const span = Math.max(4, p.max - p.min);
+        const gmin = Math.floor(p.min - span * 0.45), gmax = Math.ceil(p.max + span * 0.45);
+        const band = span * 0.15;
+        const zones = [
+          { from: gmin, to: p.min, color: COL.alarm }, { from: p.min, to: p.min + band, color: COL.warn },
+          { from: p.min + band, to: p.max - band, color: COL.ok }, { from: p.max - band, to: p.max, color: COL.warn },
+          { from: p.max, to: gmax, color: COL.alarm },
+        ];
+        const z = !isFinite(p.v) ? "#9e9e9e" : p.v < p.min || p.v > p.max ? COL.alarm : p.v < p.min + band || p.v > p.max - band ? COL.warn : COL.ok;
+        return this._gauge({ value: p.v, min: gmin, max: gmax, zones, color: z, text: isFinite(p.v) ? this._n(p.v, 1) : "–", unit: p.unit, label: an.probes.length > 1 ? p.label : "", entity: p.id, blink: p.state === "alarm" });
+      }).join("");
+    }
+    const max = Number(cfg.max_power) || 2000;
+    const [txt, unit] = this._pw(an.p);
+    return this._gauge({ value: isFinite(an.p) ? an.p : 0, min: 0, max, zones: [], color, text: txt, unit, label: this._t("power"), entity: a.power, glow: an.status === "running" || an.comp });
+  }
+
+  _gauge({ value, min, max, zones, color, text, unit, label, entity, glow, blink }) {
+    const ang = (v) => A0 + SWEEP * Math.min(1, Math.max(0, (v - min) / (max - min || 1)));
+    const va = isFinite(value) ? ang(value) : A0;
+    const [kx, ky] = polar(50, 47, 36, va);
+    const zoneP = zones.map((z) => `<path d="${arc(50, 47, 43, ang(z.from), ang(z.to))}" stroke="${z.color}" class="g-zone"/>`).join("");
+    const big = text.length > 5 ? 13 : 16;
+    const [mx, my] = polar(50, 47, 43, A0), [Mx, My] = polar(50, 47, 43, A0 + SWEEP);
+    const fmtEnd = (v) => (Math.abs(v) >= 1000 ? this._n(v / 1000, 1) + "k" : this._n(v, 0));
+    return `<svg viewBox="0 0 100 84" class="gsvg${blink ? " blink" : ""}" data-entity="${esc(entity || "")}">
+      <path d="${arc(50, 47, 36, A0, A0 + SWEEP)}" class="g-track"/>
+      ${zoneP}
+      ${isFinite(value) ? `<path d="${arc(50, 47, 36, A0, va)}" stroke="${color}" class="g-val${glow ? " glow" : ""}"/>` : ""}
+      ${isFinite(value) ? `<circle cx="${kx.toFixed(2)}" cy="${ky.toFixed(2)}" r="4.2" fill="${color}" class="g-knob"/>` : ""}
+      <text x="50" y="${label ? 51 : 53}" class="g-v" style="font-size:${big}px">${esc(text)}<tspan class="g-u" dx="1.5">${esc(unit)}</tspan></text>
+      ${label ? `<text x="50" y="66" class="g-l">${esc(label)}</text>` : ""}
+      <text x="${(mx + 2).toFixed(1)}" y="${(my + 9).toFixed(1)}" class="g-e">${fmtEnd(min)}</text>
+      <text x="${(Mx - 2).toFixed(1)}" y="${(My + 9).toFixed(1)}" class="g-e">${fmtEnd(max)}</text>
+    </svg>`;
+  }
+
+  _stat(label, value, sub, cls = "") {
+    return `<div class="st ${cls}"><div class="sl">${label}</div><div class="sv">${value}</div>${sub ? `<div class="ss">${sub}</div>` : ""}</div>`;
+  }
+
+  _stats(a, cfg, an, now) {
+    const c = this._config, costs = c.show_costs !== false;
+    const out = [];
+    const ek = (k) => (costs ? `${this._kwh(k)}<span class="cost">${this._eur(k)}</span>` : this._kwh(k));
+    if (an.kind === "cycle") {
+      if (an.status === "running" || an.status === "pause") {
+        let sub = `${this._t("since")} ${this._clock(an.last.start)}`;
+        if (an.avg && an.avg > now - an.last.start) sub += ` · ${this._t("est")} ${this._dur(an.avg - (now - an.last.start))}`;
+        out.push(this._stat(this._t("run"), this._dur(now - an.last.start), sub, "hl"));
+        out.push(this._stat(this._t("run_energy"), ek(an.runE)));
+      } else if (an.last) {
+        out.push(this._stat(this._t("last_run"), this._dur(an.last.end - an.last.start), `${this._t("ended")} ${this._clock(an.last.end)}`, an.status === "done" ? "hl" : ""));
+        out.push(this._stat(this._t("run_energy"), ek(an.runE)));
+      } else {
+        out.push(this._stat(this._t("power"), this._pws(an.p)));
+      }
+      out.push(this._stat(this._t("today"), ek(an.todayE)));
+      out.push(this._stat(this._t("runs_today"), String(an.runsToday), an.avg ? `${this._t("avg")} ${this._dur(an.avg)}` : ""));
+    } else {
+      out.push(this._stat(this._t("compressor"), an.online ? (an.comp ? this._pws(an.p) : this._t("off")) : "–", "", an.comp ? "hl" : ""));
+      out.push(this._stat(this._t("cycles"), String(an.cycles), `${this._t("duty")} ${this._n(an.duty * 100, 0)} %`));
+      out.push(this._stat(this._t("today"), ek(an.todayE)));
+      if (an.yearE != null) out.push(this._stat(this._t("year"), `${this._n(an.yearE, 0)} kWh`, costs ? `${this._eur(an.yearE)}${this._t("per_year")}` : ""));
+      if (an.door) out.push(this._stat(this._t("door"), an.door.open ? this._t("door_open") : "✓", an.door.open ? this._dur(now - an.door.since) : "", an.door.state !== "ok" ? "bad" : ""));
+    }
+    return out.join("");
+  }
+
+  _chart(a, cfg, an, now, color) {
+    const hrs = this._hours();
+    const from = now - hrs * 3600e3, N = 144, W = 300, H = 56, top = 4;
+    const pw = buckets(an.pw, from, now, N, "max");
+    const fin = pw.filter(isFinite);
+    const thr = Number(cfg.run_threshold);
+    const pmax = Math.max(thr * 2, 1, ...fin) * 1.08;
+    const y = (v) => H - (Math.max(0, v) / pmax) * (H - top);
+    const bw = W / N;
+    let d = `M0 ${H}`;
+    for (let b = 0; b < N; b++) {
+      const v = isFinite(pw[b]) ? pw[b] : 0;
+      d += ` L${(b * bw).toFixed(1)} ${y(v).toFixed(1)} L${((b + 1) * bw).toFixed(1)} ${y(v).toFixed(1)}`;
+    }
+    const line = d.replace(/^M0 \S+ L/, "M") ;
+    d += ` L${W} ${H} Z`;
+    const gid = `${this._uid}-g-${(a.power || "").replace(/[^a-z0-9]/gi, "")}`;
+    const x = (t) => ((t - from) / (now - from)) * W;
+    let shade = "";
+    if (an.kind === "cycle") {
+      for (const s of an.segs) {
+        const e = s.end ?? now;
+        if (e < from) continue;
+        const x0 = Math.max(0, x(s.start)), x1 = Math.min(W, x(e));
+        shade += `<rect x="${x0.toFixed(1)}" y="0" width="${Math.max(1, x1 - x0).toFixed(1)}" height="${H}" class="seg"/>`;
+      }
+    }
+    let temps = "";
+    if (an.kind === "cool") {
+      const tc = ["#e0f7fa", "#b39ddb"];
+      an.probes.forEach((p, k) => {
+        const pts = buckets(this._series(p.id), from, now, N, "last");
+        const span = Math.max(4, p.max - p.min);
+        const lo = p.min - span * 0.45, hi = p.max + span * 0.45;
+        let path = "", pen = false;
+        pts.forEach((v, b) => {
+          if (!isFinite(v)) { pen = false; return; }
+          const yy = H - ((Math.min(hi, Math.max(lo, v)) - lo) / (hi - lo)) * (H - top);
+          path += `${pen ? "L" : "M"}${((b + 0.5) * bw).toFixed(1)} ${yy.toFixed(1)} `;
+          pen = true;
+        });
+        if (path) temps += `<path d="${path}" class="tline" stroke="${tc[k] || tc[0]}"/>`;
+      });
+    }
+    const half = hrs / 2;
+    const legend = an.kind === "cool" && an.probes.length
+      ? an.probes.map((p, k) => `<span><i style="background:${["#e0f7fa", "#b39ddb"][k]}"></i>${esc(p.label || "°C")}</span>`).join("") + `<span><i style="background:${esc(color)}"></i>W</span>`
+      : "";
+    return `<div class="chart" data-entity="${esc(a.power)}">
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        <defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${esc(color)}" stop-opacity=".55"/><stop offset="1" stop-color="${esc(color)}" stop-opacity=".03"/></linearGradient></defs>
+        ${shade}
+        <path d="${d}" fill="url(#${gid})"/>
+        <path d="${line}" class="pline" stroke="${esc(color)}"/>
+        ${fin.length && Math.max(...fin) > thr ? `<line x1="0" x2="${W}" y1="${y(thr).toFixed(1)}" y2="${y(thr).toFixed(1)}" class="thr"/>` : ""}
+        ${temps}
+      </svg>
+      <div class="axis"><span>−${this._n(hrs, 0)} h</span><span class="mx">max ${this._pws(fin.length ? Math.max(...fin) : 0)}</span>${legend ? `<span class="lg">${legend}</span>` : `<span>−${this._n(half, half % 1 ? 1 : 0)} h</span>`}<span>${this._t("now")}</span></div>
+    </div>`;
+  }
+
+  _onClick(e) {
+    const path = e.composedPath();
+    const chip = path.find((el) => el.classList?.contains("done-chip"));
+    if (chip) {
+      e.stopPropagation();
+      const a = this._config.appliances[Number(chip.dataset.i)];
+      const an = this._analyzeCycle(a, this._cfg(a), Date.now());
+      if (an.last?.end) {
+        try { localStorage.setItem(this._dismissKey(a), String(an.last.end)); }
+        catch (err) { this._dis = { ...(this._dis || {}), [a.power]: an.last.end }; }
+        this._dismissVer++;
+        this._render();
+      }
+      return;
+    }
+    const el = path.find((x) => x.dataset && x.dataset.entity);
+    if (el && el.dataset.entity) {
+      const ev = new Event("hass-more-info", { bubbles: true, composed: true });
+      ev.detail = { entityId: el.dataset.entity };
+      this.dispatchEvent(ev);
+    }
+  }
+}
+
+const STYLE = `
+:host{display:block}
+ha-card{padding:14px 14px 12px;overflow:hidden}
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:0 2px 12px}
+.ttl{display:flex;align-items:center;gap:8px;font-size:1.25rem;font-weight:500;letter-spacing:.2px}
+.ttl ha-icon{--mdc-icon-size:24px;color:var(--primary-color)}
+.hchips{display:flex;gap:6px;flex-wrap:wrap}
+.hchip{display:inline-flex;align-items:center;gap:4px;font-size:12px;padding:3px 9px 3px 7px;border-radius:999px;background:color-mix(in srgb,var(--primary-text-color) 7%,transparent);color:var(--secondary-text-color);white-space:nowrap}
+.hchip ha-icon{--mdc-icon-size:15px}
+.hchip.run{color:var(--primary-color);background:color-mix(in srgb,var(--primary-color) 14%,transparent)}
+.hchip.done{color:${COL.done};background:color-mix(in srgb,${COL.done} 15%,transparent)}
+.hchip.alarm{color:#fff;background:${COL.alarm};animation:blink 1.2s ease-in-out infinite}
+.grid{display:grid;gap:12px}
+.empty{padding:18px;color:var(--secondary-text-color);text-align:center}
+.tile{position:relative;border-radius:16px;padding:12px 12px 8px;cursor:pointer;
+  background:linear-gradient(140deg,color-mix(in srgb,var(--ac) 13%,transparent),color-mix(in srgb,var(--ac) 2%,transparent) 55%,transparent);
+  border:1px solid color-mix(in srgb,var(--ac) 22%,var(--divider-color,rgba(127,127,127,.2)));transition:box-shadow .3s,border-color .3s}
+.tile.active{box-shadow:0 0 0 1px color-mix(in srgb,var(--ac) 35%,transparent),0 6px 22px -10px var(--ac)}
+.tile.s-alarm{border-color:${COL.alarm};animation:alarmglow 1.4s ease-in-out infinite}
+.tile.s-warn{border-color:${COL.warn}}
+.tile.s-done{border-color:color-mix(in srgb,${COL.done} 60%,transparent)}
+.top{display:flex;align-items:center;gap:10px}
+.ico{width:40px;height:40px;flex:none;border-radius:12px;display:grid;place-items:center;color:var(--ac);background:color-mix(in srgb,var(--ac) 16%,transparent)}
+.ico ha-icon{--mdc-icon-size:24px}
+.ico.spin ha-icon{animation:spin 1.6s linear infinite;animation-delay:inherit}
+.ico.pulse{animation:pulse 2.4s ease-in-out infinite}
+.nm{flex:1;min-width:0}
+.n{font-weight:500;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sub{font-size:12px;color:var(--secondary-text-color);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;padding:4px 10px;border-radius:999px;white-space:nowrap;color:var(--sc);background:color-mix(in srgb,var(--sc) 15%,transparent)}
+.chip .dot{width:7px;height:7px;border-radius:50%;background:var(--sc)}
+.s-running .chip .dot,.s-cooling .chip .dot{animation:blink 1.6s ease-in-out infinite}
+.s-alarm .chip{color:#fff;background:${COL.alarm};animation:blink 1.2s ease-in-out infinite}
+.s-alarm .chip .dot{background:#fff}
+.done-chip{cursor:pointer}
+.body{display:flex;gap:10px;align-items:center;margin-top:8px}
+.gauges{display:flex;gap:2px;flex:none}
+.gsvg{width:112px;height:auto;display:block;overflow:visible}
+.compact .gsvg{width:88px}
+.g-track{fill:none;stroke:color-mix(in srgb,var(--primary-text-color) 10%,transparent);stroke-width:7;stroke-linecap:round}
+.g-zone{fill:none;stroke-width:2.4;opacity:.85}
+.g-val{fill:none;stroke-width:7;stroke-linecap:round;transition:all .6s}
+.g-val.glow{filter:drop-shadow(0 0 3px currentColor)}
+.g-knob{stroke:var(--card-background-color,var(--ha-card-background,#fff));stroke-width:2}
+.g-v{text-anchor:middle;fill:var(--primary-text-color);font-weight:500}
+.g-u{font-size:7.5px;fill:var(--secondary-text-color);font-weight:400}
+.g-l{text-anchor:middle;font-size:7.5px;fill:var(--secondary-text-color)}
+.g-e{text-anchor:middle;font-size:6px;fill:var(--secondary-text-color);opacity:.7}
+.blink{animation:blink 1.2s ease-in-out infinite}
+.stats{flex:1;min-width:0;display:grid;grid-template-columns:1fr 1fr;gap:6px 10px}
+.st{min-width:0}
+.sl{font-size:10.5px;text-transform:uppercase;letter-spacing:.5px;color:var(--secondary-text-color);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sv{font-size:14.5px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sv .cost{display:block;font-size:11.5px;font-weight:400;color:var(--secondary-text-color)}
+.ss{font-size:11px;color:var(--secondary-text-color);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.st.hl .sv{color:var(--ac)}
+.s-done .st.hl .sv{color:${COL.done}}
+.st.bad .sv{color:${COL.alarm}}
+.compact .stats{gap:3px 8px}.compact .sv{font-size:13px}
+.chart{margin-top:8px}
+.chart svg{width:100%;height:48px;display:block;overflow:visible}
+.pline{fill:none;stroke-width:1.3;vector-effect:non-scaling-stroke}
+.tline{fill:none;stroke-width:1.4;vector-effect:non-scaling-stroke;opacity:.9}
+.thr{stroke:var(--secondary-text-color);stroke-dasharray:3 3;stroke-width:1;opacity:.45;vector-effect:non-scaling-stroke}
+.seg{fill:var(--ac);opacity:.08}
+.axis{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:10px;color:var(--secondary-text-color);margin-top:2px}
+.axis .mx{opacity:.8}
+.axis .lg{display:flex;gap:8px}.axis .lg i{display:inline-block;width:8px;height:3px;border-radius:2px;margin-right:3px;vertical-align:middle}
+@media (max-width:420px){.gsvg{width:96px}.stats{grid-template-columns:1fr}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--ac) 45%,transparent)}50%{box-shadow:0 0 0 6px transparent}}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.45}}
+@keyframes alarmglow{0%,100%{box-shadow:0 0 0 0 rgba(229,57,53,.0)}50%{box-shadow:0 0 0 3px rgba(229,57,53,.35)}}
+`;
+
+/* ---------- editor ---------- */
+class FriggApplianceCardEditor extends HTMLElement {
+  setConfig(config) {
+    this._config = { ...config, appliances: (config.appliances || []).map((a) => ({ ...a })) };
+    this._render();
+  }
+  set hass(h) { this._hass = h; this._render(); }
+
+  _de() { return (this._hass?.locale?.language || this._hass?.language || "de").startsWith("de"); }
+  _fire() {
+    this.dispatchEvent(new CustomEvent("config-changed", { detail: { config: this._config }, bubbles: true, composed: true }));
+  }
+  _clean(o) {
+    const r = {};
+    for (const [k, v] of Object.entries(o)) if (v !== "" && v !== undefined && v !== null) r[k] = v;
+    return r;
+  }
+
+  _render() {
+    if (!this._hass || !this._config) return;
+    const de = this._de();
+    if (!this._root) {
+      this._root = document.createElement("div");
+      this._root.innerHTML = `<style>
+        .apps{display:flex;flex-direction:column;gap:8px;margin-top:16px}
+        .h{font-weight:500;margin:18px 0 4px;display:flex;align-items:center;gap:6px}
+        ha-expansion-panel{--expansion-panel-summary-padding:0 8px}
+        .bar{display:flex;gap:4px;justify-content:flex-end;margin:4px 0 8px}
+        .bar button,.add{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--divider-color);background:transparent;color:var(--primary-text-color);border-radius:8px;padding:5px 9px;cursor:pointer;font:inherit;font-size:13px}
+        .bar button:hover,.add:hover{background:color-mix(in srgb,var(--primary-color) 10%,transparent)}
+        .bar button.del{color:var(--error-color,#db4437)}
+        .add{margin-top:10px;color:var(--primary-color);border-color:var(--primary-color)}
+        .ph{display:flex;align-items:center;gap:8px}
+        .ver{font-size:11px;color:var(--secondary-text-color);margin-top:14px;text-align:right}
+      </style>`;
+      this._gform = document.createElement("ha-form");
+      this._gform.computeLabel = (s) => this._label(s);
+      this._gform.addEventListener("value-changed", (e) => {
+        e.stopPropagation();
+        const v = this._clean(e.detail.value);
+        this._config = { ...v, appliances: this._config.appliances };
+        this._fire();
+      });
+      this._head = document.createElement("div");
+      this._head.className = "h";
+      this._list = document.createElement("div");
+      this._list.className = "apps";
+      this._add = document.createElement("button");
+      this._add.className = "add";
+      this._add.addEventListener("click", () => {
+        this._config = { ...this._config, appliances: [...this._config.appliances, { type: "washer" }] };
+        this._open = new Set([...(this._open || []), this._config.appliances.length - 1]);
+        this._rebuild = true;
+        this._fire();
+        this._render();
+      });
+      this._ver = document.createElement("div");
+      this._ver.className = "ver";
+      this._ver.textContent = `Frigg Appliance Card v${FRIGG_VERSION}`;
+      this._root.append(this._gform, this._head, this._list, this._add, this._ver);
+      this.appendChild(this._root);
+      this._panels = [];
+      this._open = this._open || new Set();
+    }
+    this._head.innerHTML = `<ha-icon icon="mdi:home-heart"></ha-icon>${de ? "Geräte" : "Appliances"}`;
+    this._add.innerHTML = `<ha-icon icon="mdi:plus"></ha-icon>${de ? "Gerät hinzufügen" : "Add appliance"}`;
+    const { appliances, ...glob } = this._config;
+    this._gform.hass = this._hass;
+    this._gform.data = glob;
+    this._gform.schema = this._globalSchema();
+
+    if (this._rebuild || this._panels.length !== appliances.length) this._buildPanels();
+    appliances.forEach((a, i) => {
+      const p = this._panels[i];
+      const t = TYPES[a.type] ? a.type : "generic";
+      p.panel.header = `${a.name || TYPE_NAMES[t][de ? 0 : 1]}${a.power ? "" : de ? "  (Leistungssensor fehlt)" : "  (power sensor missing)"}`;
+      p.panel.leftChevron = false;
+      p.form.hass = this._hass;
+      p.form.data = a;
+      p.form.schema = this._appSchema(t);
+      p.up.disabled = i === 0;
+      p.down.disabled = i === appliances.length - 1;
+    });
+  }
+
+  _buildPanels() {
+    this._rebuild = false;
+    this._list.innerHTML = "";
+    this._panels = [];
+    const de = this._de();
+    this._config.appliances.forEach((a, i) => {
+      const panel = document.createElement("ha-expansion-panel");
+      panel.outlined = true;
+      panel.expanded = this._open.has(i);
+      panel.addEventListener("expanded-changed", (e) => {
+        if (e.detail?.expanded) this._open.add(i); else this._open.delete(i);
+      });
+      const t = TYPES[a.type] ? a.type : "generic";
+      const icon = document.createElement("ha-icon");
+      icon.slot = "icons";
+      icon.setAttribute("icon", a.icon || TYPES[t].icon);
+      const bar = document.createElement("div");
+      bar.className = "bar";
+      const mk = (ic, txt, cls, fn) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        if (cls) b.className = cls;
+        b.innerHTML = `<ha-icon icon="${ic}" style="--mdc-icon-size:18px"></ha-icon>${txt}`;
+        b.addEventListener("click", fn);
+        bar.appendChild(b);
+        return b;
+      };
+      const up = mk("mdi:arrow-up", "", "", () => this._move(i, -1));
+      const down = mk("mdi:arrow-down", "", "", () => this._move(i, 1));
+      mk("mdi:delete-outline", de ? "Entfernen" : "Remove", "del", () => {
+        const arr = this._config.appliances.slice();
+        arr.splice(i, 1);
+        this._config = { ...this._config, appliances: arr };
+        this._open = new Set([...this._open].filter((x) => x !== i).map((x) => (x > i ? x - 1 : x)));
+        this._rebuild = true;
+        this._fire();
+        this._render();
+      });
+      const form = document.createElement("ha-form");
+      form.computeLabel = (s) => this._label(s, this._config.appliances[i]?.type);
+      form.addEventListener("value-changed", (e) => {
+        e.stopPropagation();
+        const arr = this._config.appliances.slice();
+        arr[i] = this._clean(e.detail.value);
+        this._config = { ...this._config, appliances: arr };
+        icon.setAttribute("icon", arr[i].icon || (TYPES[arr[i].type] || TYPES.generic).icon);
+        this._fire();
+        this._render();
+      });
+      panel.append(icon, bar, form);
+      this._list.appendChild(panel);
+      this._panels.push({ panel, form, up, down });
+    });
+  }
+
+  _move(i, d) {
+    const arr = this._config.appliances.slice();
+    const j = i + d;
+    if (j < 0 || j >= arr.length) return;
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+    this._config = { ...this._config, appliances: arr };
+    const oi = this._open.has(i), oj = this._open.has(j);
+    this._open.delete(i); this._open.delete(j);
+    if (oi) this._open.add(j);
+    if (oj) this._open.add(i);
+    this._rebuild = true;
+    this._fire();
+    this._render();
+  }
+
+  _globalSchema() {
+    const de = this._de();
+    const opt = (v, d, e) => ({ value: v, label: de ? d : e });
+    return [
+      { type: "grid", name: "", schema: [
+        { name: "title", selector: { text: {} } },
+        { name: "icon", selector: { icon: {} } },
+      ] },
+      { type: "grid", name: "", schema: [
+        { name: "price", selector: { number: { min: 0, max: 2, step: 0.001, mode: "box", unit_of_measurement: "€/kWh" } } },
+        { name: "price_entity", selector: { entity: { domain: ["sensor", "input_number"] } } },
+      ] },
+      { type: "grid", name: "", schema: [
+        { name: "columns", selector: { select: { mode: "dropdown", options: [opt("auto", "Automatisch", "Auto"), opt("1", "1 Spalte", "1 column"), opt("2", "2 Spalten", "2 columns"), opt("3", "3 Spalten", "3 columns")] } } },
+        { name: "history_hours", selector: { number: { min: 2, max: 168, step: 1, mode: "box", unit_of_measurement: "h" } } },
+      ] },
+      { type: "expandable", name: "display", flatten: true, title: de ? "Anzeige" : "Display", icon: "mdi:eye-settings-outline", schema: [
+        { type: "grid", name: "", schema: [
+          { name: "show_header", selector: { boolean: {} } },
+          { name: "show_summary", selector: { boolean: {} } },
+          { name: "show_chart", selector: { boolean: {} } },
+          { name: "show_costs", selector: { boolean: {} } },
+          { name: "show_current", selector: { boolean: {} } },
+          { name: "compact", selector: { boolean: {} } },
+        ] },
+        { name: "currency", selector: { text: {} } },
+      ] },
+    ];
+  }
+
+  _appSchema(t) {
+    const de = this._de();
+    const cool = isCool(t);
+    const typeOpts = Object.keys(TYPES).map((k) => ({ value: k, label: TYPE_NAMES[k][de ? 0 : 1] }));
+    const num = (name, min, max, step, unit) => ({ name, selector: { number: { min, max, step, mode: "box", unit_of_measurement: unit } } });
+    const s = [
+      { type: "grid", name: "", schema: [
+        { name: "name", selector: { text: {} } },
+        { name: "type", selector: { select: { mode: "dropdown", options: typeOpts } } },
+      ] },
+      { name: "power", selector: { entity: { domain: "sensor" } } },
+      { type: "grid", name: "", schema: [
+        { name: "current", selector: { entity: { domain: "sensor" } } },
+        { name: "energy", selector: { entity: { domain: "sensor" } } },
+      ] },
+    ];
+    if (cool) {
+      s.push({ type: "grid", name: "", schema: [
+        { name: "temperature", selector: { entity: { domain: "sensor" } } },
+        { name: "temp_label", selector: { text: {} } },
+        num("temp_min", -40, 30, 0.5, "°C"), num("temp_max", -40, 30, 0.5, "°C"),
+      ] });
+      if (t === "fridge_freezer") {
+        s.push({ type: "grid", name: "", schema: [
+          { name: "temperature_2", selector: { entity: { domain: "sensor" } } },
+          { name: "temp2_label", selector: { text: {} } },
+          num("temp2_min", -40, 30, 0.5, "°C"), num("temp2_max", -40, 30, 0.5, "°C"),
+        ] });
+      }
+      s.push({ name: "door", selector: { entity: { domain: "binary_sensor" } } });
+    }
+    s.push({ type: "expandable", name: "advanced", flatten: true, title: de ? "Erweitert" : "Advanced", icon: "mdi:tune", schema: [
+      { type: "grid", name: "", schema: [
+        { name: "icon", selector: { icon: {} } },
+        { name: "color", selector: { text: {} } },
+        num("max_power", 10, 5000, 10, "W"),
+        num("run_threshold", 0.5, 500, 0.5, "W"),
+        ...(cool
+          ? [num("alarm_delay", 0, 240, 1, "min"), num("door_delay", 0, 60, 1, "min")]
+          : [num("finish_delay", 0, 60, 1, "min"), num("min_run", 0, 60, 1, "min"), num("done_hold", 0, 1440, 5, "min")]),
+      ] },
+    ] });
+    return s;
+  }
+
+  _label(s, type) {
+    const de = this._de();
+    const d = (TYPES[type] || {})[s.name];
+    const std = d !== undefined ? (de ? ` (Std. ${d})` : ` (default ${d})`) : "";
+    const L = {
+      title: ["Titel", "Title"], icon: ["Icon", "Icon"], price: ["Strompreis", "Electricity price"],
+      price_entity: ["Strompreis-Entität (optional)", "Price entity (optional)"], columns: ["Spalten", "Columns"],
+      history_hours: ["Verlauf (Stunden)", "History (hours)"], show_header: ["Kopfzeile", "Header"],
+      show_summary: ["Tagessumme im Kopf", "Daily total in header"], show_chart: ["Tagesverlauf", "Daily chart"],
+      show_costs: ["Kosten anzeigen", "Show costs"], show_current: ["Stromstärke anzeigen", "Show current"],
+      compact: ["Kompakt", "Compact"], currency: ["Währung", "Currency"],
+      name: ["Name", "Name"], type: ["Gerätetyp", "Appliance type"], power: ["Leistung (W) – Pflicht", "Power (W) – required"],
+      current: ["Stromstärke (A)", "Current (A)"], energy: ["Energiezähler (kWh, optional)", "Energy meter (kWh, optional)"],
+      temperature: ["Temperatursensor", "Temperature sensor"], temp_label: ["Bezeichnung", "Label"],
+      temp_min: ["Min. Temperatur", "Min temperature"], temp_max: ["Max. Temperatur", "Max temperature"],
+      temperature_2: ["Temperatursensor 2 (Gefrierteil)", "Temperature sensor 2 (freezer)"], temp2_label: ["Bezeichnung 2", "Label 2"],
+      temp2_min: ["Min. Temperatur 2", "Min temperature 2"], temp2_max: ["Max. Temperatur 2", "Max temperature 2"],
+      door: ["Türkontakt (optional)", "Door contact (optional)"], color: ["Akzentfarbe (z. B. #29b6f6)", "Accent colour (e.g. #29b6f6)"],
+      max_power: ["Max. Leistung Gauge", "Gauge max power"], run_threshold: ["Laufschwelle", "Running threshold"],
+      finish_delay: ["Fertig nach Pause von", "Done after pause of"], min_run: ["Mindestlaufzeit", "Minimum run time"],
+      done_hold: ["„Fertig“ anzeigen für", "Show “done” for"], alarm_delay: ["Alarm nach", "Alarm after"],
+      door_delay: ["Türalarm nach", "Door alarm after"],
+    }[s.name];
+    return (L ? L[de ? 0 : 1] : s.name) + std;
+  }
+}
+
+if (!customElements.get("frigg-appliance-card")) customElements.define("frigg-appliance-card", FriggApplianceCard);
+if (!customElements.get("frigg-appliance-card-editor")) customElements.define("frigg-appliance-card-editor", FriggApplianceCardEditor);
+window.customCards = window.customCards || [];
+if (!window.customCards.some((c) => c.type === "frigg-appliance-card")) {
+  window.customCards.push({
+    type: "frigg-appliance-card",
+    name: "Frigg Appliance Card",
+    description: "Household appliances: fridge & freezer temperatures, washer/dryer cycle-end detection, energy, costs & daily chart",
+    preview: true,
+    documentationURL: "https://github.com/muhkuh666/Frigg-Appliance-Card",
+  });
+}
+console.info(`%c FRIGG-APPLIANCE-CARD %c v${FRIGG_VERSION} `, "color:#0d2230;background:#4dd0e1;font-weight:700", "color:#4dd0e1;background:#0d2230");
