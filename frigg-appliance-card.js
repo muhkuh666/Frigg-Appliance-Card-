@@ -4,7 +4,7 @@
  * cycle-end detection, energy & cost, temperature alarms, daily chart.
  * MIT © muhkuh666 – https://github.com/muhkuh666/Frigg-Appliance-Card
  */
-const FRIGG_VERSION = "1.1.0";
+const FRIGG_VERSION = "1.2.0";
 
 const TYPES = {
   washer: { icon: "mdi:washing-machine", color: "#29b6f6", kind: "cycle", max_power: 2300, run_threshold: 5, finish_delay: 5, min_run: 3, done_hold: 120 },
@@ -48,6 +48,8 @@ const TXT = {
   d_thaw_z: ["Mit Eiskristallen oder ≤ 4 °C wieder einfrierbar", "Refreezable if ice crystals remain or ≤ 4 °C"],
   d_crit_f: ["Fleisch, Fisch, Milch, Eier, Reste", "Meat, fish, dairy, eggs, leftovers"],
   d_crit_z: ["Nicht wieder einfrieren, Verderbliches entsorgen", "Don't refreeze, discard perishables"],
+  year_e: ["Dieses Jahr", "This year"], counter: ["Aktivierungen", "Activations"], ambient: ["Umgebung", "Ambient"],
+  off_q: ["Aus?", "Off?"], open: ["offen", "open"], closed: ["zu", "closed"], on: ["an", "on"], off_s: ["aus", "off"],
   over: ["über", "above"], left: ["noch", "still"], until_crit: ["bis kritisch", "until critical"], peak: ["max", "max"], ended: ["fertig um", "finished"], est: ["Rest ≈", "left ≈"],
 };
 
@@ -236,6 +238,16 @@ class FriggApplianceCard extends HTMLElement {
     const s = new Set();
     for (const a of this._config?.appliances || [])
       for (const k of ["power", "current", "energy", "temperature", "temperature_2", "door"]) if (a[k]) s.add(a[k]);
+    return [...s];
+  }
+  _ent(x) { return typeof x === "string" ? { entity: x } : x && x.entity ? x : null; }
+  _sigIds() {
+    const s = new Set(this._ids());
+    for (const a of this._config?.appliances || []) {
+      for (const k of ["voltage", "ambient", "switch", "counter", "energy_year"]) if (a[k]) s.add(a[k]);
+      for (const x of a.extra_entities || []) { const e = this._ent(x); if (e) s.add(e.entity); }
+    }
+    for (const x of this._config?.header_entities || []) { const e = this._ent(x); if (e) s.add(e.entity); }
     return [...s];
   }
 
@@ -473,9 +485,9 @@ class FriggApplianceCard extends HTMLElement {
 
   _sig(now) {
     const S = this._hass.states;
-    const parts = this._ids().map((id) => (S[id] ? S[id].state + "|" + S[id].last_updated : "-"));
+    const parts = this._sigIds().map((id) => (S[id] ? S[id].state + "|" + S[id].last_updated : "-"));
     if (this._config.price_entity) parts.push(S[this._config.price_entity]?.state);
-    return parts.join(";") + `#${this._histVer}#${this._cfgVer}#${this._dismissVer}#${Math.floor(now / 20000)}#${this._lang()}`;
+    return parts.join(";") + `#${this._histVer}#${this._cfgVer}#${this._dismissVer}#${this._armed || ""}#${Math.floor(now / 20000)}#${this._lang()}`;
   }
 
   _render() {
@@ -518,7 +530,7 @@ class FriggApplianceCard extends HTMLElement {
       chips.push(`<span class="hchip"><ha-icon icon="mdi:lightning-bolt"></ha-icon>${this._kwh(kwh)}${c.show_costs !== false ? ` · ${this._eur(kwh)}` : ""}</span>`);
     }
     return `<div class="hdr"><div class="ttl"><ha-icon icon="${esc(c.icon || "mdi:home-heart")}"></ha-icon><span>${esc(c.title ?? this._t("title"))}</span></div>
-      <div class="hchips">${chips.join("")}</div></div>`;
+      <div class="hchips">${chips.join("")}</div></div>${this._headerEntities()}`;
   }
 
   _statusInfo(an, cfg, now) {
@@ -555,6 +567,10 @@ class FriggApplianceCard extends HTMLElement {
     const sub = [];
     if (an.online && isFinite(an.p)) sub.push(this._pws(an.p));
     if (c.show_current !== false && isFinite(an.current)) sub.push(`${this._n(an.current, 2)} A`);
+    const num = (id) => { const x = id && this._hass.states[id]; return x && !BAD.includes(x.state) ? parseFloat(x.state) : NaN; };
+    const vv = num(a.voltage), amb = num(a.ambient);
+    if (isFinite(vv)) sub.push(`${this._n(vv, 0)} V`);
+    if (isFinite(amb)) sub.push(`${this._t("ambient")} ${this._n(amb, 1)} °C`);
     const chipCls = an.status === "done" ? "chip done-chip" : "chip";
     const chipTitle = an.status === "done" ? ` title="${this._t("dismiss")}"` : "";
     return `<div class="tile s-${an.status}${active ? " active" : ""}" style="--ac:${esc(color)};--sc:${si.col}" data-entity="${esc(a.power || a.temperature || "")}">
@@ -562,6 +578,7 @@ class FriggApplianceCard extends HTMLElement {
         <div class="ico ${iconAnim}" style="animation-delay:${animDelay}"><ha-icon icon="${esc(a.icon || cfg.icon)}"></ha-icon></div>
         <div class="nm"><div class="n">${esc(name)}</div><div class="sub">${sub.join(" · ") || "&nbsp;"}</div></div>
         <div class="${chipCls}" data-i="${i}"${chipTitle}><span class="dot"></span>${esc(si.txt)}</div>
+        ${this._switchBtn(a.switch)}
       </div>
       <div class="body">
         <div class="gauges">${this._gauges(a, cfg, an, color)}</div>
@@ -612,6 +629,65 @@ class FriggApplianceCard extends HTMLElement {
     </svg>`;
   }
 
+  _switchBtn(id) {
+    const st = id && this._hass.states[id];
+    if (!st) return "";
+    const on = st.state === "on", armed = this._armed === id;
+    return `<button class="sw${on ? " on" : ""}${armed ? " armed" : ""}" data-switch="${esc(id)}" title="${esc(st.attributes?.friendly_name || id)}">
+      <ha-icon icon="mdi:power"></ha-icon>${armed ? `<span>${this._t("off_q")}</span>` : ""}</button>`;
+  }
+
+  _headerEntities() {
+    const list = (this._config.header_entities || []).map((x) => this._ent(x)).filter(Boolean);
+    if (!list.length) return "";
+    return `<div class="hents">${list.map((e) => {
+      const st = this._hass.states[e.entity];
+      if (!st) return "";
+      const dom = e.entity.split(".")[0], at = st.attributes || {};
+      const name = e.name || at.friendly_name || e.entity;
+      let icon = e.icon || at.icon, val, cls = "";
+      if (dom === "binary_sensor") {
+        const on = st.state === "on";
+        const door = ["door", "window", "opening", "garage_door"].includes(at.device_class) || /contact|t(ü|u)r|eingang|fenster/i.test(e.entity + name);
+        icon = icon || (door ? (on ? "mdi:door-open" : "mdi:door-closed") : on ? "mdi:checkbox-blank-circle" : "mdi:checkbox-blank-circle-outline");
+        val = door ? this._t(on ? "open" : "closed") : this._t(on ? "on" : "off_s");
+        cls = on && door ? "warn" : "";
+      } else if (dom === "switch" || dom === "light" || dom === "input_boolean") {
+        const on = st.state === "on";
+        icon = icon || (dom === "light" ? "mdi:lightbulb" : "mdi:toggle-switch-variant");
+        val = this._t(on ? "on" : "off_s");
+        cls = on ? "on" : "";
+      } else {
+        const v = parseFloat(st.state);
+        icon = icon || (at.device_class === "temperature" ? "mdi:thermometer" : at.device_class === "humidity" ? "mdi:water-percent" : "mdi:information-outline");
+        val = isFinite(v) ? `${this._n(v, Math.abs(v) < 100 && v % 1 ? 1 : 0)} ${at.unit_of_measurement || ""}` : st.state;
+      }
+      const tog = ["switch", "light", "input_boolean"].includes(dom);
+      return `<span class="hent ${cls}" ${tog ? `data-toggle="${esc(e.entity)}"` : `data-entity="${esc(e.entity)}"`}><ha-icon icon="${esc(icon)}"></ha-icon><span class="hn">${esc(name)}</span><b>${esc(val)}</b></span>`;
+    }).join("")}</div>`;
+  }
+
+  _extraStats(a) {
+    const out = [];
+    const costs = this._config.show_costs !== false;
+    const ey = a.energy_year && this._hass.states[a.energy_year];
+    if (ey && !BAD.includes(ey.state)) {
+      let k = parseFloat(ey.state);
+      if (/^wh$/i.test(ey.attributes?.unit_of_measurement || "")) k /= 1000;
+      out.push(this._stat(this._t("year_e"), costs ? `${this._kwh(k)}<span class="cost">${this._eur(k)}</span>` : this._kwh(k)));
+    }
+    const ct = a.counter && this._hass.states[a.counter];
+    if (ct && !BAD.includes(ct.state)) out.push(this._stat(this._t("counter"), this._n(parseFloat(ct.state), 0)));
+    for (const x of a.extra_entities || []) {
+      const e = this._ent(x), st = e && this._hass.states[e.entity];
+      if (!st) continue;
+      const v = parseFloat(st.state), u = st.attributes?.unit_of_measurement || "";
+      const val = BAD.includes(st.state) ? "–" : isFinite(v) ? `${this._n(v, Math.abs(v) >= 100 || v % 1 === 0 ? 0 : 2)} ${u}` : st.state;
+      out.push(this._stat(esc(e.name || st.attributes?.friendly_name || e.entity), esc(val)));
+    }
+    return out.join("");
+  }
+
   _shelfRows(an) {
     const rows = an.probes.filter((p) => p.shelf);
     if (!rows.length) return "";
@@ -637,6 +713,10 @@ class FriggApplianceCard extends HTMLElement {
   }
 
   _stats(a, cfg, an, now) {
+    return this._stats0(a, cfg, an, now) + this._extraStats(a);
+  }
+
+  _stats0(a, cfg, an, now) {
     const c = this._config, costs = c.show_costs !== false;
     const out = [];
     const ek = (k) => (costs ? `${this._kwh(k)}<span class="cost">${this._eur(k)}</span>` : this._kwh(k));
@@ -740,6 +820,30 @@ class FriggApplianceCard extends HTMLElement {
       }
       return;
     }
+    const sw = path.find((el) => el.dataset && el.dataset.switch);
+    if (sw) {
+      e.stopPropagation();
+      const id = sw.dataset.switch, st = this._hass.states[id];
+      const dom = id.split(".")[0];
+      if (st?.state === "on" && this._armed !== id) {
+        this._armed = id;
+        clearTimeout(this._armT);
+        this._armT = setTimeout(() => { this._armed = null; this._render(); }, 4000);
+        this._render();
+        return;
+      }
+      this._armed = null;
+      this._hass.callService(dom === "light" ? "light" : dom === "input_boolean" ? "input_boolean" : "switch", st?.state === "on" ? "turn_off" : "turn_on", { entity_id: id });
+      this._render();
+      return;
+    }
+    const tg = path.find((el) => el.dataset && el.dataset.toggle);
+    if (tg) {
+      e.stopPropagation();
+      const id = tg.dataset.toggle, dom = id.split(".")[0];
+      this._hass.callService(dom, "toggle", { entity_id: id });
+      return;
+    }
     const sr = path.find((el) => el.dataset && el.dataset.shelf);
     if (sr) {
       e.stopPropagation();
@@ -771,6 +875,17 @@ ha-card{padding:14px 14px 12px;overflow:hidden}
 .hchip.done{color:${COL.done};background:color-mix(in srgb,${COL.done} 15%,transparent)}
 .hchip.alarm{color:#fff;background:${COL.alarm};animation:blink 1.2s ease-in-out infinite}
 .grid{display:grid;gap:12px}
+.hents{display:flex;flex-wrap:wrap;gap:6px;margin:-4px 2px 12px}
+.hent{display:inline-flex;align-items:center;gap:5px;font-size:12px;padding:4px 10px 4px 8px;border-radius:10px;cursor:pointer;
+  background:color-mix(in srgb,var(--primary-text-color) 6%,transparent);color:var(--secondary-text-color)}
+.hent ha-icon{--mdc-icon-size:16px}.hent b{color:var(--primary-text-color);font-weight:500}
+.hent.on{color:#ffc107;background:color-mix(in srgb,#ffc107 14%,transparent)}
+.hent.warn{color:${COL.warn};background:color-mix(in srgb,${COL.warn} 14%,transparent)}.hent.warn b{color:${COL.warn}}
+.sw{flex:none;display:inline-flex;align-items:center;gap:4px;height:30px;min-width:30px;padding:0 7px;border-radius:999px;border:1px solid var(--divider-color,rgba(127,127,127,.3));
+  background:transparent;color:var(--secondary-text-color);cursor:pointer;font:inherit;font-size:12px;font-weight:600}
+.sw ha-icon{--mdc-icon-size:17px}
+.sw.on{color:var(--ac);border-color:color-mix(in srgb,var(--ac) 50%,transparent);background:color-mix(in srgb,var(--ac) 12%,transparent)}
+.sw.armed{color:#fff;background:${COL.alarm};border-color:${COL.alarm}}
 .empty{padding:18px;color:var(--secondary-text-color);text-align:center}
 .tile{position:relative;border-radius:16px;padding:12px 12px 8px;cursor:pointer;
   background:linear-gradient(140deg,color-mix(in srgb,var(--ac) 13%,transparent),color-mix(in srgb,var(--ac) 2%,transparent) 55%,transparent);
@@ -1011,6 +1126,7 @@ class FriggApplianceCardEditor extends HTMLElement {
         { name: "price", selector: { number: { min: 0, max: 2, step: 0.001, mode: "box", unit_of_measurement: "€/kWh" } } },
         { name: "price_entity", selector: { entity: { domain: ["sensor", "input_number"] } } },
       ] },
+      { name: "header_entities", selector: { entity: { multiple: true } } },
       { type: "grid", name: "", schema: [
         { name: "columns", selector: { select: { mode: "dropdown", options: [opt("auto", "Automatisch", "Auto"), opt("1", "1 Spalte", "1 column"), opt("2", "2 Spalten", "2 columns"), opt("3", "3 Spalten", "3 columns")] } } },
         { name: "history_hours", selector: { number: { min: 2, max: 168, step: 1, mode: "box", unit_of_measurement: "h" } } },
@@ -1044,7 +1160,13 @@ class FriggApplianceCardEditor extends HTMLElement {
       { type: "grid", name: "", schema: [
         { name: "current", selector: { entity: { domain: "sensor" } } },
         { name: "energy", selector: { entity: { domain: "sensor" } } },
+        { name: "voltage", selector: { entity: { domain: "sensor" } } },
+        { name: "ambient", selector: { entity: { domain: "sensor" } } },
+        { name: "energy_year", selector: { entity: { domain: "sensor" } } },
+        { name: "counter", selector: { entity: { domain: ["counter", "sensor", "input_number"] } } },
+        { name: "switch", selector: { entity: { domain: ["switch", "input_boolean"] } } },
       ] },
+      { name: "extra_entities", selector: { entity: { multiple: true } } },
     ];
     if (cool) {
       s.push({ type: "grid", name: "", schema: [
@@ -1097,7 +1219,11 @@ class FriggApplianceCardEditor extends HTMLElement {
       max_power: ["Max. Leistung Gauge", "Gauge max power"], run_threshold: ["Laufschwelle", "Running threshold"],
       finish_delay: ["Fertig nach Pause von", "Done after pause of"], min_run: ["Mindestlaufzeit", "Minimum run time"],
       done_hold: ["„Fertig“ anzeigen für", "Show “done” for"], alarm_delay: ["Alarm nach", "Alarm after"],
-      door_delay: ["Türalarm nach", "Door alarm after"], show_shelf: ["Haltbarkeit anzeigen", "Show shelf life"],
+      door_delay: ["Türalarm nach", "Door alarm after"],
+      voltage: ["Spannung (V)", "Voltage (V)"], ambient: ["Umgebungstemp. (z. B. Steckdose)", "Ambient temp. (e.g. plug)"],
+      energy_year: ["Jahreszähler (kWh)", "Yearly meter (kWh)"], counter: ["Aktivierungszähler", "Activation counter"],
+      switch: ["Schalter / Steckdose", "Switch / plug"], extra_entities: ["Zusätzliche Entitäten", "Extra entities"],
+      header_entities: ["Raum-Entitäten im Kopf (Türen, Licht, Temperatur)", "Room entities in header (doors, light, temperature)"], show_shelf: ["Haltbarkeit anzeigen", "Show shelf life"],
       spoil_temp: ["Kühlteil kritisch über", "Fridge critical above"], thaw_temp: ["Gefrierteil aufgetaut über", "Freezer thawed above"],
       spoil_hours: ["Kritisch nach", "Critical after"],
     }[s.name];

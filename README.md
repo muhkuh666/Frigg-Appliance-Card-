@@ -15,6 +15,8 @@
 - **Temperature alarm**: too warm/too cold shows a warning first, then a blinking alarm after a configurable delay (opening the door briefly doesn't trigger it). Optional door contact with door alarm.
 - **Shelf-life info per temperature probe**: *Optimal / Good / Shortened / Check perishables* for the fridge, *Optimal / OK short-term / May be thawing / Thawed* for the freezer – including how long it has been too warm, the peak temperature and a countdown until it becomes critical. A critical excursion (default: fridge > 7 °C or freezer > 4 °C for 2 h) stays visible as a blinking alarm until you tap it, even after the temperature has recovered.
 - **Daily chart** (history, default 24 h): power with highlighted cycles and threshold line, temperatures overlaid for cooling appliances.
+- **Room bar**: doors, lights, temperature of the room (e.g. basement) as chips in the header – lights/switches toggle on tap.
+- **Plug details**: voltage, ambient (plug) temperature, yearly meter with costs, activation counter, any extra entities, and an on/off button for the plug (turning off needs a second tap).
 - **Header summary**: running / done / alarms and today's total kWh & €.
 - **Fully configurable in the visual editor** (add, sort and remove appliances, all thresholds). Detects your appliances automatically when the card is added.
 - German & English.
@@ -65,6 +67,7 @@ appliances:
 | `history_hours` | 24 | History window for chart, averages and projection |
 | `show_header`, `show_summary`, `show_chart`, `show_costs`, `show_current` | true | Toggle parts |
 | `compact` | false | Smaller gauges |
+| `header_entities` | – | List of entities shown as chips under the title (doors, lights, temperatures) |
 | `show_shelf` | true | Shelf-life rows for temperature probes |
 
 ### Appliance
@@ -76,6 +79,12 @@ appliances:
 | `power` | **required** | Power sensor (W) |
 | `current` | – | Current sensor (A) |
 | `energy` | – | Energy meter (kWh/Wh); otherwise integrated from power |
+| `voltage` | – | Voltage sensor (V) |
+| `ambient` | – | Ambient / plug temperature (shown only, never used for alarms) |
+| `energy_year` | – | Yearly meter (kWh) – shown with costs |
+| `counter` | – | Activation counter |
+| `switch` | – | Plug switch – power button on the tile, turning off needs a second tap |
+| `extra_entities` | – | Any further entities shown as stats (`- entity: …` / `name: …`) |
 | `icon`, `color` | by type | Icon and accent colour |
 | `max_power` | by type | Gauge maximum (W) |
 | `run_threshold` | 5 W / 15 W (cooling) | Above = running / compressor on |
