@@ -13,6 +13,7 @@
 - **Energy & costs**: consumption of the current/last cycle, today and number of cycles today – from an energy meter or integrated from the power sensor. Fixed price or price entity (€/kWh or ct/kWh).
 - **Fridge / freezer**: temperature gauges with green/orange/red zones, compressor state, compressor cycles and duty cycle today, yearly projection (kWh & €).
 - **Temperature alarm**: too warm/too cold shows a warning first, then a blinking alarm after a configurable delay (opening the door briefly doesn't trigger it). Optional door contact with door alarm.
+- **Shelf-life info per temperature probe**: *Optimal / Good / Shortened / Check perishables* for the fridge, *Optimal / OK short-term / May be thawing / Thawed* for the freezer – including how long it has been too warm, the peak temperature and a countdown until it becomes critical. A critical excursion (default: fridge > 7 °C or freezer > 4 °C for 2 h) stays visible as a blinking alarm until you tap it, even after the temperature has recovered.
 - **Daily chart** (history, default 24 h): power with highlighted cycles and threshold line, temperatures overlaid for cooling appliances.
 - **Header summary**: running / done / alarms and today's total kWh & €.
 - **Fully configurable in the visual editor** (add, sort and remove appliances, all thresholds). Detects your appliances automatically when the card is added.
@@ -64,6 +65,7 @@ appliances:
 | `history_hours` | 24 | History window for chart, averages and projection |
 | `show_header`, `show_summary`, `show_chart`, `show_costs`, `show_current` | true | Toggle parts |
 | `compact` | false | Smaller gauges |
+| `show_shelf` | true | Shelf-life rows for temperature probes |
 
 ### Appliance
 
@@ -84,6 +86,19 @@ appliances:
 | `temperature_2`, `temp2_label`, `temp2_min`, `temp2_max` | −35…−15 °C | Second probe (`fridge_freezer`) |
 | `alarm_delay` | 15 min (freezer 20) | Out of range this long → alarm |
 | `door`, `door_delay` | –, 2 min | Door contact & door alarm delay |
+| `spoil_temp` | 7 °C | Fridge probe: above this, shelf life counts as shortened |
+| `thaw_temp` | 4 °C | Freezer probe: above this, food counts as thawed |
+| `spoil_hours` | 2 h | Time above the limit until "check perishables" |
+
+## About the shelf-life thresholds
+
+Guidance values, not a food-safety guarantee – always check the food itself and the packaging.
+
+- Fridge: Verbraucherzentrale/UBA recommend about 7 °C, BfR max. 7 °C and preferably below 5 °C; some products need colder storage (packaged mince max. 2 °C).
+- Freezer: best-before dates of frozen food refer to −18 °C.
+- USDA/FDA: discard perishable food that was above 4 °C (40 °F) for 2 hours or more; thawed frozen food may be refrozen if it still has ice crystals or is at 4 °C or below.
+
+Set `spoil_temp` to 4 if you want the stricter USDA threshold for the fridge.
 
 ## Notification when the laundry is done (optional)
 

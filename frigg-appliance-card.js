@@ -4,15 +4,15 @@
  * cycle-end detection, energy & cost, temperature alarms, daily chart.
  * MIT © muhkuh666 – https://github.com/muhkuh666/Frigg-Appliance-Card
  */
-const FRIGG_VERSION = "1.0.0";
+const FRIGG_VERSION = "1.1.0";
 
 const TYPES = {
   washer: { icon: "mdi:washing-machine", color: "#29b6f6", kind: "cycle", max_power: 2300, run_threshold: 5, finish_delay: 5, min_run: 3, done_hold: 120 },
   dryer: { icon: "mdi:tumble-dryer", color: "#ffa726", kind: "cycle", max_power: 2800, run_threshold: 5, finish_delay: 5, min_run: 3, done_hold: 120 },
   dishwasher: { icon: "mdi:dishwasher", color: "#26a69a", kind: "cycle", max_power: 2200, run_threshold: 5, finish_delay: 10, min_run: 5, done_hold: 120 },
-  fridge: { icon: "mdi:fridge-outline", color: "#4fc3f7", kind: "cool", max_power: 400, run_threshold: 15, temp_min: 0, temp_max: 8, alarm_delay: 15, door_delay: 2 },
-  freezer: { icon: "mdi:snowflake", color: "#7986cb", kind: "cool", max_power: 400, run_threshold: 15, temp_min: -35, temp_max: -15, alarm_delay: 20, door_delay: 2 },
-  fridge_freezer: { icon: "mdi:fridge", color: "#4dd0e1", kind: "cool", max_power: 700, run_threshold: 15, temp_min: 0, temp_max: 8, temp2_min: -35, temp2_max: -15, alarm_delay: 15, door_delay: 2 },
+  fridge: { icon: "mdi:fridge-outline", color: "#4fc3f7", kind: "cool", max_power: 400, run_threshold: 15, temp_min: 0, temp_max: 8, alarm_delay: 15, door_delay: 2, spoil_temp: 7, thaw_temp: 4, spoil_hours: 2 },
+  freezer: { icon: "mdi:snowflake", color: "#7986cb", kind: "cool", max_power: 400, run_threshold: 15, temp_min: -35, temp_max: -15, alarm_delay: 20, door_delay: 2, spoil_temp: 7, thaw_temp: 4, spoil_hours: 2 },
+  fridge_freezer: { icon: "mdi:fridge", color: "#4dd0e1", kind: "cool", max_power: 700, run_threshold: 15, temp_min: 0, temp_max: 8, temp2_min: -35, temp2_max: -15, alarm_delay: 15, door_delay: 2, spoil_temp: 7, thaw_temp: 4, spoil_hours: 2 },
   generic: { icon: "mdi:power-plug", color: "#ab47bc", kind: "cycle", max_power: 2000, run_threshold: 5, finish_delay: 2, min_run: 1, done_hold: 60 },
 };
 const TYPE_NAMES = {
@@ -33,7 +33,22 @@ const TXT = {
   none: ["Noch keine Geräte – im Editor hinzufügen.", "No appliances yet – add them in the editor."],
   title: ["Hausgeräte", "Appliances"], n_running: ["laufen", "running"], n_running1: ["läuft", "running"],
   n_done: ["fertig", "done"], n_alarm: ["Alarm", "alarm"], since: ["seit", "since"], door: ["Tür", "Door"],
-  per_year: ["/Jahr", "/year"], run_energy: ["Verbrauch", "Consumption"], ended: ["fertig um", "finished"], est: ["Rest ≈", "left ≈"],
+  per_year: ["/Jahr", "/year"], run_energy: ["Verbrauch", "Consumption"],
+  shelf: ["Haltbarkeit", "Shelf life"], check: ["prüfen", "check"],
+  sh_opt: ["Optimal", "Optimal"], sh_good: ["Gut", "Good"], sh_cold: ["Zu kalt", "Too cold"], sh_short: ["Verkürzt", "Shortened"],
+  sh_crit_f: ["Verderbliches prüfen", "Check perishables"], sh_shortok: ["Kurzfristig ok", "OK short-term"],
+  sh_thawrisk: ["Antauen möglich", "May be thawing"], sh_thawing: ["Taut an", "Thawing"], sh_thawed: ["Aufgetaut", "Thawed"],
+  sh_crit_z: ["Aufgetaut – prüfen", "Thawed – check food"],
+  d_opt_f: ["Haltbar bis MHD", "Keeps until best-before date"],
+  d_good_f: ["MHD gilt bis 7 °C · Empfindliches (Hack, Fisch) kälter", "Best-before valid up to 7 °C · keep mince & fish colder"],
+  d_cold_f: ["Salat & Gemüse können erfrieren", "Salad & vegetables may freeze"],
+  d_opt_z: ["Haltbar bis MHD (bezogen auf −18 °C)", "Keeps until best-before (based on −18 °C)"],
+  d_short_z: ["MHD gilt für −18 °C · Qualität sinkt langsam", "Best-before assumes −18 °C · quality slowly drops"],
+  d_risk_z: ["Nur kurz lagern · Ware prüfen", "Short storage only · check food"],
+  d_thaw_z: ["Mit Eiskristallen oder ≤ 4 °C wieder einfrierbar", "Refreezable if ice crystals remain or ≤ 4 °C"],
+  d_crit_f: ["Fleisch, Fisch, Milch, Eier, Reste", "Meat, fish, dairy, eggs, leftovers"],
+  d_crit_z: ["Nicht wieder einfrieren, Verderbliches entsorgen", "Don't refreeze, discard perishables"],
+  over: ["über", "above"], left: ["noch", "still"], until_crit: ["bis kritisch", "until critical"], peak: ["max", "max"], ended: ["fertig um", "finished"], est: ["Rest ≈", "left ≈"],
 };
 
 const COL = { ok: "#43a047", warn: "#fb8c00", alarm: "#e53935", done: "#66bb6a", pause: "#ffb300", muted: "var(--secondary-text-color)" };
@@ -355,6 +370,48 @@ class FriggApplianceCard extends HTMLElement {
     return { id, label, v, state, since, min, max, dir: v > max ? "high" : v < min ? "low" : null, unit: st.attributes?.unit_of_measurement || "°C" };
   }
 
+  _shelfDismissed(id, start) {
+    try { return Number(localStorage.getItem(`frigg-shelf:${id}`)) === start; } catch (e) { return !!(this._dis && this._dis["s:" + id] === start); }
+  }
+
+  /** shelf-life assessment for one temperature probe */
+  _shelf(p, c, now) {
+    if (!isFinite(p.v)) return null;
+    const freezer = p.max <= -5;
+    const hrs = Number(c.spoil_hours) || 2;
+    const thr = freezer ? Number(c.thaw_temp) : Number(c.spoil_temp);
+    const unit = p.unit || "°C";
+    const pts = this._series(p.id);
+    const from = now - this._hours() * 3600e3;
+    const exc = segments(pts, thr, 0).filter((s) => (s.end ?? now) > from).map((s) => {
+      let peak = -Infinity;
+      for (const q of pts) if (q.t >= s.start && q.t <= (s.end ?? now) && isFinite(q.v)) peak = Math.max(peak, q.v);
+      return { ...s, dur: (s.end ?? now) - s.start, peak };
+    });
+    const T = (k) => this._t(k);
+    const deg = `${this._n(thr, thr % 1 ? 1 : 0)} ${unit}`;
+    const crit = exc.filter((e) => e.dur >= hrs * 3600e3).pop();
+    if (crit && !this._shelfDismissed(p.id, crit.start)) {
+      return { level: "crit", id: p.id, start: crit.start, title: T(freezer ? "sh_crit_z" : "sh_crit_f"),
+        detail: `${this._clock(crit.start)}–${crit.end ? this._clock(crit.end) : T("now")} ${T("over")} ${deg} (${this._dur(crit.dur)}, ${T("peak")} ${this._n(crit.peak, 1)} ${unit}) · ${T(freezer ? "d_crit_z" : "d_crit_f")}` };
+    }
+    const cur = exc.length && exc[exc.length - 1].end == null ? exc[exc.length - 1] : null;
+    if (cur) {
+      return { level: "warn", title: T(freezer ? "sh_thawed" : "sh_short"),
+        detail: `${T("over")} ${deg} ${T("since")} ${this._dur(cur.dur)} · ${T("left")} ${this._dur(hrs * 3600e3 - cur.dur)} ${T("until_crit")}${freezer ? " · " + T("d_thaw_z") : ""}` };
+    }
+    const v = p.v;
+    if (freezer) {
+      if (v >= 0) return { level: "warn", title: T("sh_thawing"), detail: T("d_thaw_z") };
+      if (v > -12) return { level: "warn", title: T("sh_thawrisk"), detail: T("d_risk_z") };
+      if (v > -18) return { level: "info", title: T("sh_shortok"), detail: T("d_short_z") };
+      return { level: "ok", title: T("sh_opt"), detail: T("d_opt_z") };
+    }
+    if (v < 0) return { level: "info", title: T("sh_cold"), detail: T("d_cold_f") };
+    if (v <= 5) return { level: "ok", title: T("sh_opt"), detail: T("d_opt_f") };
+    return { level: "good", title: T("sh_good"), detail: T("d_good_f") };
+  }
+
   _analyzeCool(a, c, now) {
     const st = a.power && this._hass.states[a.power];
     const online = st && !BAD.includes(st.state);
@@ -376,6 +433,7 @@ class FriggApplianceCard extends HTMLElement {
       a.temp_label || (a.type === "fridge_freezer" ? (de ? "Kühlteil" : "Fridge") : a.name || ""), now));
     if (a.type === "fridge_freezer" && a.temperature_2) probes.push(this._probe(a.temperature_2, Number(c.temp2_min), Number(c.temp2_max), Number(c.alarm_delay),
       a.temp2_label || (de ? "Gefrierteil" : "Freezer"), now));
+    if (this._config.show_shelf !== false) for (const p of probes) p.shelf = this._shelf(p, c, now);
     let door = null;
     const ds = a.door && this._hass.states[a.door];
     if (ds && !BAD.includes(ds.state)) {
@@ -394,7 +452,7 @@ class FriggApplianceCard extends HTMLElement {
     const states = [...probes.map((x) => x.state), door?.state];
     let status;
     if (!online && !probes.some((x) => x.state !== "offline")) status = "offline";
-    else if (states.includes("alarm")) status = "alarm";
+    else if (states.includes("alarm") || probes.some((x) => x.shelf?.level === "crit")) status = "alarm";
     else if (states.includes("warn")) status = "warn";
     else status = comp ? "cooling" : "resting";
     const cst = a.current && this._hass.states[a.current];
@@ -478,6 +536,8 @@ class FriggApplianceCard extends HTMLElement {
     if (s === "warn" || s === "alarm") {
       const col = s === "alarm" ? COL.alarm : COL.warn;
       if (an.door && an.door.state !== "ok") return { col, txt: `${this._t("door_open")} · ${this._dur(now - an.door.since)}` };
+      const sc = s === "alarm" && an.probes.find((x) => x.shelf?.level === "crit" && x.state !== "alarm");
+      if (sc && !an.probes.some((x) => x.state === "alarm")) return { col, txt: `${an.probes.length > 1 ? sc.label + ": " : ""}${this._t("shelf")} ${this._t("check")}` };
       const pr = an.probes.find((x) => x.state === s);
       return { col, txt: pr ? `${an.probes.length > 1 ? pr.label + " " : ""}${this._t(pr.dir === "high" ? "too_warm" : "too_cold")}${pr.since ? " · " + this._dur(now - pr.since) : ""}` : s };
     }
@@ -507,6 +567,7 @@ class FriggApplianceCard extends HTMLElement {
         <div class="gauges">${this._gauges(a, cfg, an, color)}</div>
         <div class="stats">${this._stats(a, cfg, an, now)}</div>
       </div>
+      ${an.kind === "cool" ? this._shelfRows(an) : ""}
       ${c.show_chart !== false && a.power ? this._chart(a, cfg, an, now, color) : ""}
     </div>`;
   }
@@ -549,6 +610,26 @@ class FriggApplianceCard extends HTMLElement {
       <text x="${(mx + 2).toFixed(1)}" y="${(my + 9).toFixed(1)}" class="g-e">${fmtEnd(min)}</text>
       <text x="${(Mx - 2).toFixed(1)}" y="${(My + 9).toFixed(1)}" class="g-e">${fmtEnd(max)}</text>
     </svg>`;
+  }
+
+  _shelfRows(an) {
+    const rows = an.probes.filter((p) => p.shelf);
+    if (!rows.length) return "";
+    if (rows.every((p) => ["ok", "good"].includes(p.shelf.level))) {
+      return `<div class="shelf"><div class="sr lv-${rows.some((p) => p.shelf.level === "good") ? "good" : "ok"} one" title="${esc(rows.map((p) => `${p.label}: ${p.shelf.detail}`).join("\n"))}">
+        <ha-icon icon="mdi:check-circle-outline"></ha-icon>
+        <div class="st2"><div class="t"><span class="k">${this._t("shelf")}</span> ${rows.map((p) => `${rows.length > 1 ? esc(p.label) + " " : ""}<b class="g-${p.shelf.level}">${esc(p.shelf.title)}</b>`).join(" · ")}
+        <span class="d1">${rows.length === 1 ? "· " + esc(rows[0].shelf.detail) : ""}</span></div></div></div></div>`;
+    }
+    const ic = { ok: "mdi:check-circle-outline", good: "mdi:check-circle-outline", info: "mdi:information-outline", warn: "mdi:timer-sand", crit: "mdi:alert-octagon-outline" };
+    return `<div class="shelf">${rows.map((p) => {
+      const sh = p.shelf;
+      const lbl = rows.length > 1 || an.probes.length > 1 ? `${esc(p.label)} · ` : "";
+      return `<div class="sr lv-${sh.level}"${sh.level === "crit" ? ` data-shelf="${esc(sh.id)}" data-start="${sh.start}" title="${this._t("dismiss")}"` : ""}>
+        <ha-icon icon="${ic[sh.level]}"></ha-icon>
+        <div class="st2"><div class="t"><span class="k">${this._t("shelf")}</span> ${lbl}<b>${esc(sh.title)}</b></div><div class="d">${esc(sh.detail)}</div></div>
+      </div>`;
+    }).join("")}</div>`;
   }
 
   _stat(label, value, sub, cls = "") {
@@ -659,6 +740,15 @@ class FriggApplianceCard extends HTMLElement {
       }
       return;
     }
+    const sr = path.find((el) => el.dataset && el.dataset.shelf);
+    if (sr) {
+      e.stopPropagation();
+      try { localStorage.setItem(`frigg-shelf:${sr.dataset.shelf}`, sr.dataset.start); }
+      catch (err) { this._dis = { ...(this._dis || {}), ["s:" + sr.dataset.shelf]: Number(sr.dataset.start) }; }
+      this._dismissVer++;
+      this._render();
+      return;
+    }
     const el = path.find((x) => x.dataset && x.dataset.entity);
     if (el && el.dataset.entity) {
       const ev = new Event("hass-more-info", { bubbles: true, composed: true });
@@ -727,6 +817,17 @@ ha-card{padding:14px 14px 12px;overflow:hidden}
 .s-done .st.hl .sv{color:${COL.done}}
 .st.bad .sv{color:${COL.alarm}}
 .compact .stats{gap:3px 8px}.compact .sv{font-size:13px}
+.shelf{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+.sr{display:flex;gap:8px;align-items:flex-start;padding:7px 9px;border-radius:10px;background:color-mix(in srgb,var(--lc) 11%,transparent);border-left:3px solid var(--lc);--lc:${COL.ok}}
+.sr ha-icon{--mdc-icon-size:18px;color:var(--lc);flex:none;margin-top:1px}
+.sr .st2{min-width:0}
+.sr .t{font-size:13px}.sr .t b{color:var(--lc);font-weight:600}
+.sr .k{font-size:10.5px;text-transform:uppercase;letter-spacing:.5px;color:var(--secondary-text-color);margin-right:2px}
+.sr .d{font-size:11.5px;color:var(--secondary-text-color);line-height:1.35}
+.sr.one{padding:5px 9px;align-items:center}.sr.one ha-icon{margin-top:0}.sr .d1{font-size:11.5px;color:var(--secondary-text-color)}
+.sr b.g-good{color:#7cb342}.sr b.g-ok{color:${COL.ok}}
+.sr.lv-good{--lc:#7cb342}.sr.lv-info{--lc:#29b6f6}.sr.lv-warn{--lc:${COL.warn}}
+.sr.lv-crit{--lc:${COL.alarm};cursor:pointer;animation:blink 1.6s ease-in-out infinite}
 .chart{margin-top:8px}
 .chart svg{width:100%;height:48px;display:block;overflow:visible}
 .pline{fill:none;stroke-width:1.3;vector-effect:non-scaling-stroke}
@@ -921,6 +1022,7 @@ class FriggApplianceCardEditor extends HTMLElement {
           { name: "show_chart", selector: { boolean: {} } },
           { name: "show_costs", selector: { boolean: {} } },
           { name: "show_current", selector: { boolean: {} } },
+          { name: "show_shelf", selector: { boolean: {} } },
           { name: "compact", selector: { boolean: {} } },
         ] },
         { name: "currency", selector: { text: {} } },
@@ -966,7 +1068,8 @@ class FriggApplianceCardEditor extends HTMLElement {
         num("max_power", 10, 5000, 10, "W"),
         num("run_threshold", 0.5, 500, 0.5, "W"),
         ...(cool
-          ? [num("alarm_delay", 0, 240, 1, "min"), num("door_delay", 0, 60, 1, "min")]
+          ? [num("alarm_delay", 0, 240, 1, "min"), num("door_delay", 0, 60, 1, "min"),
+             num("spoil_temp", 0, 15, 0.5, "°C"), num("thaw_temp", -10, 10, 0.5, "°C"), num("spoil_hours", 0.5, 24, 0.5, "h")]
           : [num("finish_delay", 0, 60, 1, "min"), num("min_run", 0, 60, 1, "min"), num("done_hold", 0, 1440, 5, "min")]),
       ] },
     ] });
@@ -994,7 +1097,9 @@ class FriggApplianceCardEditor extends HTMLElement {
       max_power: ["Max. Leistung Gauge", "Gauge max power"], run_threshold: ["Laufschwelle", "Running threshold"],
       finish_delay: ["Fertig nach Pause von", "Done after pause of"], min_run: ["Mindestlaufzeit", "Minimum run time"],
       done_hold: ["„Fertig“ anzeigen für", "Show “done” for"], alarm_delay: ["Alarm nach", "Alarm after"],
-      door_delay: ["Türalarm nach", "Door alarm after"],
+      door_delay: ["Türalarm nach", "Door alarm after"], show_shelf: ["Haltbarkeit anzeigen", "Show shelf life"],
+      spoil_temp: ["Kühlteil kritisch über", "Fridge critical above"], thaw_temp: ["Gefrierteil aufgetaut über", "Freezer thawed above"],
+      spoil_hours: ["Kritisch nach", "Critical after"],
     }[s.name];
     return (L ? L[de ? 0 : 1] : s.name) + std;
   }
