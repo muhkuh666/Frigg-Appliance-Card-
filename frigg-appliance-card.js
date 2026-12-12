@@ -4,7 +4,7 @@
  * cycle-end detection, energy & cost, temperature alarms, daily chart.
  * MIT © muhkuh666 – https://github.com/muhkuh666/Frigg-Appliance-Card
  */
-const FRIGG_VERSION = "1.2.0";
+const FRIGG_VERSION = "1.3.0";
 
 const TYPES = {
   washer: { icon: "mdi:washing-machine", color: "#29b6f6", kind: "cycle", max_power: 2300, run_threshold: 5, finish_delay: 5, min_run: 3, done_hold: 120 },
@@ -13,11 +13,13 @@ const TYPES = {
   fridge: { icon: "mdi:fridge-outline", color: "#4fc3f7", kind: "cool", max_power: 400, run_threshold: 15, temp_min: 0, temp_max: 8, alarm_delay: 15, door_delay: 2, spoil_temp: 7, thaw_temp: 4, spoil_hours: 2 },
   freezer: { icon: "mdi:snowflake", color: "#7986cb", kind: "cool", max_power: 400, run_threshold: 15, temp_min: -35, temp_max: -15, alarm_delay: 20, door_delay: 2, spoil_temp: 7, thaw_temp: 4, spoil_hours: 2 },
   fridge_freezer: { icon: "mdi:fridge", color: "#4dd0e1", kind: "cool", max_power: 700, run_threshold: 15, temp_min: 0, temp_max: 8, temp2_min: -35, temp2_max: -15, alarm_delay: 15, door_delay: 2, spoil_temp: 7, thaw_temp: 4, spoil_hours: 2 },
+  dehumidifier: { icon: "mdi:air-humidifier", color: "#5c9dff", kind: "dry", max_power: 600, run_threshold: 20, hum_min: 45, hum_max: 60, hum_step: 5 },
   generic: { icon: "mdi:power-plug", color: "#ab47bc", kind: "cycle", max_power: 2000, run_threshold: 5, finish_delay: 2, min_run: 1, done_hold: 60 },
 };
 const TYPE_NAMES = {
   washer: ["Waschmaschine", "Washing machine"], dryer: ["Trockner", "Dryer"], dishwasher: ["Geschirrspüler", "Dishwasher"],
   fridge: ["Kühlschrank", "Fridge"], freezer: ["Gefrierschrank", "Freezer"], fridge_freezer: ["Kühl-/Gefrierkombi", "Fridge-freezer"],
+  dehumidifier: ["Luftentfeuchter", "Dehumidifier"],
   generic: ["Sonstiges Gerät", "Other appliance"],
 };
 const isCool = (t) => (TYPES[t] || TYPES.generic).kind === "cool";
@@ -48,6 +50,10 @@ const TXT = {
   d_thaw_z: ["Mit Eiskristallen oder ≤ 4 °C wieder einfrierbar", "Refreezable if ice crystals remain or ≤ 4 °C"],
   d_crit_f: ["Fleisch, Fisch, Milch, Eier, Reste", "Meat, fish, dairy, eggs, leftovers"],
   d_crit_z: ["Nicht wieder einfrieren, Verderbliches entsorgen", "Don't refreeze, discard perishables"],
+  drying: ["Entfeuchtet", "Drying"], reached: ["Ziel erreicht", "Target reached"], tank_full: ["Tank voll – leeren", "Tank full – empty it"],
+  humidity: ["Luftfeuchte", "Humidity"], target: ["Ziel", "Target"], runtime: ["Laufzeit heute", "Runtime today"], fan: ["Lüfter", "Fan"],
+  mode: ["Modus", "Mode"], status: ["Status", "Status"], tank: ["Tank", "Tank"], tank_ok: ["ok", "ok"], tank_f: ["voll", "full"],
+  too_humid: ["zu feucht", "too humid"], dry_ok: ["im Ziel", "on target"], too_dry: ["trocken", "dry"],
   year_e: ["Dieses Jahr", "This year"], counter: ["Aktivierungen", "Activations"], ambient: ["Umgebung", "Ambient"],
   off_q: ["Aus?", "Off?"], open: ["offen", "open"], closed: ["zu", "closed"], on: ["an", "on"], off_s: ["aus", "off"],
   over: ["über", "above"], left: ["noch", "still"], until_crit: ["bis kritisch", "until critical"], peak: ["max", "max"], ended: ["fertig um", "finished"], est: ["Rest ≈", "left ≈"],
@@ -197,6 +203,19 @@ class FriggApplianceCard extends HTMLElement {
       apps.push(a);
       if (apps.length >= 6) break;
     }
+    for (const id of Object.keys(S).filter((i) => i.startsWith("humidifier."))) {
+      const at = S[id].attributes || {};
+      if (at.device_class && at.device_class !== "dehumidifier" && !/entfeucht|dehumid/i.test(fn(id))) continue;
+      if (apps.length >= 8) break;
+      const dev = E[id]?.device_id;
+      const sib = (pred) => Object.keys(S).find((s) => s !== id && dev && E[s]?.device_id === dev && pred(s));
+      const a = { name: fn(id), type: "dehumidifier", humidifier: id };
+      const pw = sib((s) => s.startsWith("sensor.") && unit(s) === "W"); if (pw) a.power = pw;
+      const hu = sib((s) => s.startsWith("sensor.") && S[s].attributes.device_class === "humidity"); if (hu) a.humidity = hu;
+      const fa = sib((s) => s.startsWith("fan.")); if (fa) a.fan = fa;
+      const tk = sib((s) => s.startsWith("binary_sensor.") && /tank/i.test(s)); if (tk) a.tank = tk;
+      apps.push(a);
+    }
     return { title: (hass?.language || "de").startsWith("de") ? "Hausgeräte" : "Appliances", price: 0.32, appliances: apps };
   }
 
@@ -237,14 +256,15 @@ class FriggApplianceCard extends HTMLElement {
   _ids() {
     const s = new Set();
     for (const a of this._config?.appliances || [])
-      for (const k of ["power", "current", "energy", "temperature", "temperature_2", "door"]) if (a[k]) s.add(a[k]);
+      for (const k of ["power", "current", "energy", "temperature", "temperature_2", "door", "humidity"]) if (a[k]) s.add(a[k]);
     return [...s];
   }
   _ent(x) { return typeof x === "string" ? { entity: x } : x && x.entity ? x : null; }
   _sigIds() {
     const s = new Set(this._ids());
     for (const a of this._config?.appliances || []) {
-      for (const k of ["voltage", "ambient", "switch", "counter", "energy_year"]) if (a[k]) s.add(a[k]);
+      for (const k of ["voltage", "ambient", "switch", "counter", "energy_year", "humidifier", "fan", "tank", "status_entity"]) if (a[k]) s.add(a[k]);
+      for (const x of a.toggles || []) { const e = this._ent(x); if (e) s.add(e.entity); }
       for (const x of a.extra_entities || []) { const e = this._ent(x); if (e) s.add(e.entity); }
     }
     for (const x of this._config?.header_entities || []) { const e = this._ent(x); if (e) s.add(e.entity); }
@@ -360,6 +380,46 @@ class FriggApplianceCard extends HTMLElement {
       runE: last ? integrate(pw, last.start, last.end ?? now) : 0,
       runsToday: segs.filter((s) => (s.end ?? now) >= mid && s.start >= mid).length,
       avg, todayE,
+      current: cst && !BAD.includes(cst.state) ? parseFloat(cst.state) : NaN,
+    };
+  }
+
+  _analyzeDry(a, c, now) {
+    const S = this._hass.states;
+    const st = a.power && S[a.power];
+    const online = !!st && !BAD.includes(st.state);
+    const pw = this._series(a.power);
+    const p = online ? parseFloat(st.state) : NaN;
+    const thr = Number(c.run_threshold);
+    const mid = startOfDay(now);
+    const segs = a.power ? segments(pw, thr, 0) : [];
+    let onToday = 0;
+    for (const sg of segs) { const o = Math.min(sg.end ?? now, now) - Math.max(sg.start, mid); if (o > 0) onToday += o; }
+    const hu = a.humidifier && S[a.humidifier];
+    const huOn = hu ? hu.state === "on" : null;
+    const target = hu && isFinite(parseFloat(hu.attributes?.humidity)) ? parseFloat(hu.attributes.humidity) : null;
+    const hs = a.humidity && S[a.humidity];
+    let hum = hs && !BAD.includes(hs.state) ? parseFloat(hs.state) : NaN;
+    if (!isFinite(hum) && hu && isFinite(parseFloat(hu.attributes?.current_humidity))) hum = parseFloat(hu.attributes.current_humidity);
+    const tk = a.tank && S[a.tank];
+    const tankFull = !!tk && tk.state === "on";
+    const action = hu?.attributes?.action;
+    const running = (online && p > thr) || action === "drying";
+    let todayE;
+    if (a.energy && S[a.energy]) {
+      todayE = deltaSince(this._series(a.energy), mid);
+      if (/^wh$/i.test(S[a.energy].attributes?.unit_of_measurement || "")) todayE /= 1000;
+    } else todayE = integrate(pw, mid, now);
+    let status;
+    if (tankFull) status = "alarm";
+    else if (!online && !hu) status = "offline";
+    else if (running) status = "drying";
+    else if (huOn) status = "reached";
+    else status = online && p > 0.3 ? "standby" : "off";
+    const cst = a.current && S[a.current];
+    return {
+      kind: "dry", status, online, p, pw, segs, comp: running, hum, target, huOn, tankFull, tank: tk, todayE,
+      onToday, duty: now > mid ? onToday / (now - mid) : 0,
       current: cst && !BAD.includes(cst.state) ? parseFloat(cst.state) : NaN,
     };
   }
@@ -500,7 +560,8 @@ class FriggApplianceCard extends HTMLElement {
     const apps = c.appliances;
     const data = apps.map((a) => {
       const cfg = this._cfg(a);
-      return { a, cfg, an: isCool(a.type) ? this._analyzeCool(a, cfg, now) : this._analyzeCycle(a, cfg, now) };
+      const k = (TYPES[a.type] || TYPES.generic).kind;
+      return { a, cfg, an: k === "cool" ? this._analyzeCool(a, cfg, now) : k === "dry" ? this._analyzeDry(a, cfg, now) : this._analyzeCycle(a, cfg, now) };
     });
     const cols = String(c.columns || "auto");
     const gridCols = cols === "auto" ? "repeat(auto-fit, minmax(290px, 1fr))" : `repeat(${Math.max(1, parseInt(cols, 10) || 1)}, minmax(0, 1fr))`;
@@ -517,7 +578,7 @@ class FriggApplianceCard extends HTMLElement {
     const c = this._config;
     let running = 0, done = 0, alarm = 0, kwh = 0;
     for (const { an } of data) {
-      if (an.status === "running" || an.status === "pause") running++;
+      if (an.status === "running" || an.status === "pause" || an.status === "drying") running++;
       if (an.status === "done") done++;
       if (an.status === "alarm") alarm++;
       if (isFinite(an.todayE)) kwh += an.todayE;
@@ -536,6 +597,8 @@ class FriggApplianceCard extends HTMLElement {
   _statusInfo(an, cfg, now) {
     const s = an.status;
     const map = {
+      drying: { col: "var(--ac)", txt: this._t("drying") + (isFinite(an.hum) ? ` · ${this._n(an.hum, 0)} %` : "") },
+      reached: { col: COL.ok, txt: this._t("reached") },
       running: { col: "var(--ac)", txt: this._t("running") + (an.last ? ` · ${this._dur(now - an.last.start)}` : "") },
       pause: { col: COL.pause, txt: this._t("pause") + (an.last ? ` · ${this._dur(now - an.last.start)}` : "") },
       done: { col: COL.done, txt: `${this._t("done")} · ${an.last ? this._clock(an.last.end) : ""}` },
@@ -545,6 +608,7 @@ class FriggApplianceCard extends HTMLElement {
       cooling: { col: "var(--ac)", txt: this._t("cooling") },
       resting: { col: COL.ok, txt: this._t("resting") },
     };
+    if (an.kind === "dry" && s === "alarm") return { col: COL.alarm, txt: this._t("tank_full") };
     if (s === "warn" || s === "alarm") {
       const col = s === "alarm" ? COL.alarm : COL.warn;
       if (an.door && an.door.state !== "ok") return { col, txt: `${this._t("door_open")} · ${this._dur(now - an.door.since)}` };
@@ -560,9 +624,10 @@ class FriggApplianceCard extends HTMLElement {
     const c = this._config;
     const color = a.color || cfg.color;
     const si = this._statusInfo(an, cfg, now);
-    const active = ["running", "cooling"].includes(an.status);
+    const active = ["running", "cooling", "drying"].includes(an.status);
     const animDelay = `-${((now % 4000) / 1000).toFixed(2)}s`;
     const iconAnim = an.kind === "cycle" ? (an.status === "running" ? "spin" : "") : an.comp ? "pulse" : "";
+    const controls = an.kind === "dry" ? this._dryControls(a, an) : "";
     const name = a.name || TYPE_NAMES[a.type]?.[this._lang() === "de" ? 0 : 1] || a.power || "?";
     const sub = [];
     if (an.online && isFinite(an.p)) sub.push(this._pws(an.p));
@@ -585,11 +650,24 @@ class FriggApplianceCard extends HTMLElement {
         <div class="stats">${this._stats(a, cfg, an, now)}</div>
       </div>
       ${an.kind === "cool" ? this._shelfRows(an) : ""}
+      ${controls}
       ${c.show_chart !== false && a.power ? this._chart(a, cfg, an, now, color) : ""}
     </div>`;
   }
 
   _gauges(a, cfg, an, color) {
+    if (an.kind === "dry" && (isFinite(an.hum) || a.humidity)) {
+      const lo = an.target != null ? an.target - 5 : Number(cfg.hum_min);
+      const hi = an.target != null ? an.target + 5 : Number(cfg.hum_max);
+      const zones = [
+        { from: 20, to: Math.max(20, lo - 10), color: "#29b6f6" }, { from: Math.max(20, lo - 10), to: lo, color: "#7cb342" },
+        { from: lo, to: hi, color: COL.ok }, { from: hi, to: hi + 10, color: COL.warn }, { from: hi + 10, to: 90, color: COL.alarm },
+      ];
+      const v = an.hum;
+      const z = !isFinite(v) ? "#9e9e9e" : v > hi + 10 ? COL.alarm : v > hi ? COL.warn : v < lo - 10 ? "#29b6f6" : COL.ok;
+      return this._gauge({ value: v, min: 20, max: 90, zones, color: z, text: isFinite(v) ? this._n(v, 0) : "–", unit: "%",
+        label: an.target != null ? `${this._t("target")} ${this._n(an.target, 0)} %` : this._t("humidity"), entity: a.humidity || a.humidifier, glow: an.comp, mark: an.target });
+    }
     if (an.kind === "cool" && an.probes.length) {
       return an.probes.map((p) => {
         const span = Math.max(4, p.max - p.min);
@@ -609,7 +687,7 @@ class FriggApplianceCard extends HTMLElement {
     return this._gauge({ value: isFinite(an.p) ? an.p : 0, min: 0, max, zones: [], color, text: txt, unit, label: this._t("power"), entity: a.power, glow: an.status === "running" || an.comp });
   }
 
-  _gauge({ value, min, max, zones, color, text, unit, label, entity, glow, blink }) {
+  _gauge({ value, min, max, zones, color, text, unit, label, entity, glow, blink, mark }) {
     const ang = (v) => A0 + SWEEP * Math.min(1, Math.max(0, (v - min) / (max - min || 1)));
     const va = isFinite(value) ? ang(value) : A0;
     const [kx, ky] = polar(50, 47, 36, va);
@@ -621,12 +699,46 @@ class FriggApplianceCard extends HTMLElement {
       <path d="${arc(50, 47, 36, A0, A0 + SWEEP)}" class="g-track"/>
       ${zoneP}
       ${isFinite(value) ? `<path d="${arc(50, 47, 36, A0, va)}" stroke="${color}" class="g-val${glow ? " glow" : ""}"/>` : ""}
+      ${mark != null && isFinite(mark) ? (() => { const ma = A0 + SWEEP * Math.min(1, Math.max(0, (mark - min) / (max - min || 1))); const [x1, y1] = polar(50, 47, 30, ma), [x2, y2] = polar(50, 47, 46, ma); return `<line x1="${x1.toFixed(2)}" y1="${y1.toFixed(2)}" x2="${x2.toFixed(2)}" y2="${y2.toFixed(2)}" class="g-mark"/>`; })() : ""}
       ${isFinite(value) ? `<circle cx="${kx.toFixed(2)}" cy="${ky.toFixed(2)}" r="4.2" fill="${color}" class="g-knob"/>` : ""}
       <text x="50" y="${label ? 51 : 53}" class="g-v" style="font-size:${big}px">${esc(text)}<tspan class="g-u" dx="1.5">${esc(unit)}</tspan></text>
       ${label ? `<text x="50" y="66" class="g-l">${esc(label)}</text>` : ""}
       <text x="${(mx + 2).toFixed(1)}" y="${(my + 9).toFixed(1)}" class="g-e">${fmtEnd(min)}</text>
       <text x="${(Mx - 2).toFixed(1)}" y="${(My + 9).toFixed(1)}" class="g-e">${fmtEnd(max)}</text>
     </svg>`;
+  }
+
+  _dryControls(a, an) {
+    const S = this._hass.states, out = [];
+    const hu = a.humidifier && S[a.humidifier];
+    if (hu) {
+      out.push(`<button class="ctl${an.huOn ? " on" : ""}" data-act="hu-toggle" data-e="${esc(a.humidifier)}"><ha-icon icon="mdi:power"></ha-icon>${this._t(an.huOn ? "on" : "off_s")}</button>`);
+      if (an.target != null) {
+        out.push(`<span class="tgt"><button class="ctl sq" data-act="hu-minus" data-e="${esc(a.humidifier)}"><ha-icon icon="mdi:minus"></ha-icon></button>
+          <span class="tv">${this._t("target")} <b>${this._n(an.target, 0)} %</b></span>
+          <button class="ctl sq" data-act="hu-plus" data-e="${esc(a.humidifier)}"><ha-icon icon="mdi:plus"></ha-icon></button></span>`);
+      }
+      const modes = hu.attributes?.available_modes;
+      if (Array.isArray(modes) && modes.length > 1 && hu.attributes.mode)
+        out.push(`<button class="ctl" data-act="hu-mode" data-e="${esc(a.humidifier)}"><ha-icon icon="mdi:tune-variant"></ha-icon>${esc(hu.attributes.mode)}</button>`);
+    }
+    const fn = a.fan && S[a.fan];
+    if (fn && !BAD.includes(fn.state)) {
+      const pct = parseFloat(fn.attributes?.percentage);
+      const pm = fn.attributes?.preset_mode;
+      const txt = isFinite(pct) ? `${this._n(pct, 0)} %` : pm || this._t(fn.state === "on" ? "on" : "off_s");
+      out.push(`<button class="ctl${fn.state === "on" ? " on" : ""}" data-act="fan" data-e="${esc(a.fan)}"><ha-icon icon="mdi:fan"${fn.state === "on" ? ' class="spin"' : ""}></ha-icon>${this._t("fan")} ${esc(txt)}</button>`);
+    }
+    for (const x of a.toggles || []) {
+      const e = this._ent(x), st = e && S[e.entity];
+      if (!st) continue;
+      const on = st.state === "on";
+      const dom = e.entity.split(".")[0];
+      const icon = e.icon || (dom === "automation" ? "mdi:robot-outline" : dom === "script" ? "mdi:script-text-outline" : "mdi:toggle-switch-variant");
+      let name = e.name || st.attributes?.friendly_name || e.entity;
+      out.push(`<button class="ctl${on ? " on" : ""}" data-toggle="${esc(e.entity)}"><ha-icon icon="${esc(icon)}"></ha-icon>${esc(name)}</button>`);
+    }
+    return out.length ? `<div class="ctls">${out.join("")}</div>` : "";
   }
 
   _switchBtn(id) {
@@ -720,6 +832,20 @@ class FriggApplianceCard extends HTMLElement {
     const c = this._config, costs = c.show_costs !== false;
     const out = [];
     const ek = (k) => (costs ? `${this._kwh(k)}<span class="cost">${this._eur(k)}</span>` : this._kwh(k));
+    if (an.kind === "dry") {
+      const S = this._hass.states;
+      const hv = isFinite(an.hum) ? `${this._n(an.hum, 0)} %` : "–";
+      const lo = an.target != null ? an.target - 5 : Number(cfg.hum_min), hi = an.target != null ? an.target + 5 : Number(cfg.hum_max);
+      const ev = !isFinite(an.hum) ? "" : an.hum > hi ? this._t("too_humid") : an.hum < lo - 10 ? this._t("too_dry") : this._t("dry_ok");
+      out.push(this._stat(this._t("humidity"), hv, an.target != null ? `${this._t("target")} ${this._n(an.target, 0)} % · ${ev}` : ev, an.hum > hi ? "warnv" : ""));
+      out.push(this._stat(this._t("power"), an.online ? this._pws(an.p) : "–", "", an.comp ? "hl" : ""));
+      out.push(this._stat(this._t("runtime"), this._dur(an.onToday), `${this._t("duty")} ${this._n(an.duty * 100, 0)} %`));
+      out.push(this._stat(this._t("today"), ek(an.todayE)));
+      if (an.tank) out.push(this._stat(this._t("tank"), this._t(an.tankFull ? "tank_f" : "tank_ok"), "", an.tankFull ? "bad" : ""));
+      const ss = a.status_entity && S[a.status_entity];
+      if (ss) out.push(this._stat(this._t("status"), esc(this._hass.formatEntityState ? this._hass.formatEntityState(ss) : ss.state)));
+      return out.join("");
+    }
     if (an.kind === "cycle") {
       if (an.status === "running" || an.status === "pause") {
         let sub = `${this._t("since")} ${this._clock(an.last.start)}`;
@@ -788,8 +914,18 @@ class FriggApplianceCard extends HTMLElement {
         if (path) temps += `<path d="${path}" class="tline" stroke="${tc[k] || tc[0]}"/>`;
       });
     }
+    if (an.kind === "dry" && a.humidity) {
+      const pts = buckets(this._series(a.humidity), from, now, N, "last");
+      const yy = (v) => H - ((Math.min(90, Math.max(20, v)) - 20) / 70) * (H - top);
+      let path = "", pen = false;
+      pts.forEach((v, b) => { if (!isFinite(v)) { pen = false; return; } path += `${pen ? "L" : "M"}${((b + 0.5) * bw).toFixed(1)} ${yy(v).toFixed(1)} `; pen = true; });
+      if (path) temps += `<path d="${path}" class="tline" stroke="#e0f7fa"/>`;
+      if (an.target != null) temps += `<line x1="0" x2="${W}" y1="${yy(an.target).toFixed(1)}" y2="${yy(an.target).toFixed(1)}" class="thr tgtl"/>`;
+    }
     const half = hrs / 2;
-    const legend = an.kind === "cool" && an.probes.length
+    const legend = an.kind === "dry" && a.humidity
+      ? `<span><i style="background:#e0f7fa"></i>%</span><span><i style="background:${esc(color)}"></i>W</span>`
+      : an.kind === "cool" && an.probes.length
       ? an.probes.map((p, k) => `<span><i style="background:${["#e0f7fa", "#b39ddb"][k]}"></i>${esc(p.label || "°C")}</span>`).join("") + `<span><i style="background:${esc(color)}"></i>W</span>`
       : "";
     return `<div class="chart" data-entity="${esc(a.power)}">
@@ -837,6 +973,44 @@ class FriggApplianceCard extends HTMLElement {
       this._render();
       return;
     }
+    const act = path.find((el) => el.dataset && el.dataset.act);
+    if (act) {
+      e.stopPropagation();
+      const id = act.dataset.e, st = this._hass.states[id];
+      if (!st) return;
+      const at = st.attributes || {};
+      const a = this._config.appliances.find((x) => x.humidifier === id || x.fan === id) || {};
+      const step = Number(a.hum_step) || TYPES.dehumidifier.hum_step;
+      switch (act.dataset.act) {
+        case "hu-toggle": this._hass.callService("humidifier", st.state === "on" ? "turn_off" : "turn_on", { entity_id: id }); break;
+        case "hu-minus": case "hu-plus": {
+          const mn = Number(at.min_humidity ?? 30), mx = Number(at.max_humidity ?? 80);
+          const cur = Number(at.humidity);
+          const nv = Math.min(mx, Math.max(mn, (Math.round(cur / step) * step) + (act.dataset.act === "hu-plus" ? step : -step)));
+          this._hass.callService("humidifier", "set_humidity", { entity_id: id, humidity: nv });
+          break;
+        }
+        case "hu-mode": {
+          const m = at.available_modes || [];
+          this._hass.callService("humidifier", "set_mode", { entity_id: id, mode: m[(m.indexOf(at.mode) + 1) % m.length] });
+          break;
+        }
+        case "fan": {
+          const pm = at.preset_modes, pct = parseFloat(at.percentage);
+          if (isFinite(pct) && at.percentage_step) {
+            const stp = Number(at.percentage_step) || 33.33;
+            let n = pct + stp;
+            if (st.state !== "on") n = stp;
+            if (n > 100.5) this._hass.callService("fan", "turn_off", { entity_id: id });
+            else this._hass.callService("fan", "set_percentage", { entity_id: id, percentage: Math.min(100, Math.round(n)) });
+          } else if (Array.isArray(pm) && pm.length) {
+            this._hass.callService("fan", "set_preset_mode", { entity_id: id, preset_mode: pm[(pm.indexOf(at.preset_mode) + 1) % pm.length] });
+          } else this._hass.callService("fan", "toggle", { entity_id: id });
+          break;
+        }
+      }
+      return;
+    }
     const tg = path.find((el) => el.dataset && el.dataset.toggle);
     if (tg) {
       e.stopPropagation();
@@ -881,6 +1055,16 @@ ha-card{padding:14px 14px 12px;overflow:hidden}
 .hent ha-icon{--mdc-icon-size:16px}.hent b{color:var(--primary-text-color);font-weight:500}
 .hent.on{color:#ffc107;background:color-mix(in srgb,#ffc107 14%,transparent)}
 .hent.warn{color:${COL.warn};background:color-mix(in srgb,${COL.warn} 14%,transparent)}.hent.warn b{color:${COL.warn}}
+.ctls{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;align-items:center}
+.ctl{display:inline-flex;align-items:center;gap:5px;height:30px;padding:0 10px;border-radius:999px;border:1px solid var(--divider-color,rgba(127,127,127,.3));
+  background:transparent;color:var(--secondary-text-color);cursor:pointer;font:inherit;font-size:12px;font-weight:500;white-space:nowrap}
+.ctl ha-icon{--mdc-icon-size:16px}.ctl ha-icon.spin{animation:spin 1.4s linear infinite}
+.ctl.on{color:var(--ac);border-color:color-mix(in srgb,var(--ac) 45%,transparent);background:color-mix(in srgb,var(--ac) 12%,transparent)}
+.ctl.sq{width:30px;padding:0;justify-content:center}
+.tgt{display:inline-flex;align-items:center;gap:6px}.tgt .tv{font-size:12px;color:var(--secondary-text-color)}.tgt .tv b{color:var(--primary-text-color)}
+.g-mark{stroke:var(--primary-text-color);stroke-width:1.6;stroke-linecap:round;opacity:.85}
+.tgtl{stroke:#e0f7fa;opacity:.55}
+.st.warnv .sv{color:${COL.warn}}
 .sw{flex:none;display:inline-flex;align-items:center;gap:4px;height:30px;min-width:30px;padding:0 7px;border-radius:999px;border:1px solid var(--divider-color,rgba(127,127,127,.3));
   background:transparent;color:var(--secondary-text-color);cursor:pointer;font:inherit;font-size:12px;font-weight:600}
 .sw ha-icon{--mdc-icon-size:17px}
@@ -1148,7 +1332,7 @@ class FriggApplianceCardEditor extends HTMLElement {
 
   _appSchema(t) {
     const de = this._de();
-    const cool = isCool(t);
+    const cool = isCool(t), dry = (TYPES[t] || {}).kind === "dry";
     const typeOpts = Object.keys(TYPES).map((k) => ({ value: k, label: TYPE_NAMES[k][de ? 0 : 1] }));
     const num = (name, min, max, step, unit) => ({ name, selector: { number: { min, max, step, mode: "box", unit_of_measurement: unit } } });
     const s = [
@@ -1168,6 +1352,16 @@ class FriggApplianceCardEditor extends HTMLElement {
       ] },
       { name: "extra_entities", selector: { entity: { multiple: true } } },
     ];
+    if (dry) {
+      s.push({ type: "grid", name: "", schema: [
+        { name: "humidifier", selector: { entity: { domain: "humidifier" } } },
+        { name: "humidity", selector: { entity: { domain: "sensor" } } },
+        { name: "fan", selector: { entity: { domain: "fan" } } },
+        { name: "tank", selector: { entity: { domain: "binary_sensor" } } },
+        { name: "status_entity", selector: { entity: {} } },
+      ] });
+      s.push({ name: "toggles", selector: { entity: { multiple: true, domain: ["automation", "switch", "input_boolean", "script"] } } });
+    }
     if (cool) {
       s.push({ type: "grid", name: "", schema: [
         { name: "temperature", selector: { entity: { domain: "sensor" } } },
@@ -1189,7 +1383,7 @@ class FriggApplianceCardEditor extends HTMLElement {
         { name: "color", selector: { text: {} } },
         num("max_power", 10, 5000, 10, "W"),
         num("run_threshold", 0.5, 500, 0.5, "W"),
-        ...(cool
+        ...(dry ? [num("hum_min", 20, 90, 1, "%"), num("hum_max", 20, 90, 1, "%"), num("hum_step", 1, 10, 1, "%")] : cool
           ? [num("alarm_delay", 0, 240, 1, "min"), num("door_delay", 0, 60, 1, "min"),
              num("spoil_temp", 0, 15, 0.5, "°C"), num("thaw_temp", -10, 10, 0.5, "°C"), num("spoil_hours", 0.5, 24, 0.5, "h")]
           : [num("finish_delay", 0, 60, 1, "min"), num("min_run", 0, 60, 1, "min"), num("done_hold", 0, 1440, 5, "min")]),
@@ -1220,6 +1414,10 @@ class FriggApplianceCardEditor extends HTMLElement {
       finish_delay: ["Fertig nach Pause von", "Done after pause of"], min_run: ["Mindestlaufzeit", "Minimum run time"],
       done_hold: ["„Fertig“ anzeigen für", "Show “done” for"], alarm_delay: ["Alarm nach", "Alarm after"],
       door_delay: ["Türalarm nach", "Door alarm after"],
+      humidifier: ["Entfeuchter (humidifier)", "Dehumidifier (humidifier)"], humidity: ["Luftfeuchte-Sensor", "Humidity sensor"],
+      fan: ["Lüfter", "Fan"], tank: ["Tank voll (binary_sensor)", "Tank full (binary_sensor)"], status_entity: ["Status-Entität", "Status entity"],
+      toggles: ["Schalter / Automationen", "Switches / automations"], hum_min: ["Zielbereich min (ohne Entfeuchter)", "Target min (no humidifier)"],
+      hum_max: ["Zielbereich max", "Target max"], hum_step: ["Schrittweite Ziel", "Target step"],
       voltage: ["Spannung (V)", "Voltage (V)"], ambient: ["Umgebungstemp. (z. B. Steckdose)", "Ambient temp. (e.g. plug)"],
       energy_year: ["Jahreszähler (kWh)", "Yearly meter (kWh)"], counter: ["Aktivierungszähler", "Activation counter"],
       switch: ["Schalter / Steckdose", "Switch / plug"], extra_entities: ["Zusätzliche Entitäten", "Extra entities"],

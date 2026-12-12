@@ -14,6 +14,7 @@
 - **Fridge / freezer**: temperature gauges with green/orange/red zones, compressor state, compressor cycles and duty cycle today, yearly projection (kWh & €).
 - **Temperature alarm**: too warm/too cold shows a warning first, then a blinking alarm after a configurable delay (opening the door briefly doesn't trigger it). Optional door contact with door alarm.
 - **Shelf-life info per temperature probe**: *Optimal / Good / Shortened / Check perishables* for the fridge, *Optimal / OK short-term / May be thawing / Thawed* for the freezer – including how long it has been too warm, the peak temperature and a countdown until it becomes critical. A critical excursion (default: fridge > 7 °C or freezer > 4 °C for 2 h) stays visible as a blinking alarm until you tap it, even after the temperature has recovered.
+- **Dehumidifier**: humidity gauge with target marker and zones, *Drying / Target reached / Tank full – empty it* (blinking alarm), runtime & duty cycle today, controls for on/off, target humidity −/+, mode and fan speed, plus buttons for your automations or switches.
 - **Daily chart** (history, default 24 h): power with highlighted cycles and threshold line, temperatures overlaid for cooling appliances.
 - **Room bar**: doors, lights, temperature of the room (e.g. basement) as chips in the header – lights/switches toggle on tap.
 - **Plug details**: voltage, ambient (plug) temperature, yearly meter with costs, activation counter, any extra entities, and an on/off button for the plug (turning off needs a second tap).
@@ -75,7 +76,7 @@ appliances:
 | Option | Default | Description |
 |---|---|---|
 | `name` | type name | Display name |
-| `type` | – | `washer`, `dryer`, `dishwasher`, `fridge`, `freezer`, `fridge_freezer`, `generic` |
+| `type` | – | `washer`, `dryer`, `dishwasher`, `fridge`, `freezer`, `fridge_freezer`, `dehumidifier`, `generic` |
 | `power` | **required** | Power sensor (W) |
 | `current` | – | Current sensor (A) |
 | `energy` | – | Energy meter (kWh/Wh); otherwise integrated from power |
@@ -85,6 +86,13 @@ appliances:
 | `counter` | – | Activation counter |
 | `switch` | – | Plug switch – power button on the tile, turning off needs a second tap |
 | `extra_entities` | – | Any further entities shown as stats (`- entity: …` / `name: …`) |
+| `humidifier` | – | Dehumidifier: `humidifier.*` entity (target, mode, on/off) |
+| `humidity` | – | Dehumidifier: humidity sensor (else `current_humidity` of the humidifier) |
+| `fan` | – | Dehumidifier: fan entity – tap cycles the speed |
+| `tank` | – | Dehumidifier: tank-full binary sensor → alarm |
+| `status_entity` | – | Any status sensor shown as stat |
+| `toggles` | – | Automations / switches shown as toggle buttons |
+| `hum_min`, `hum_max`, `hum_step` | 45, 60, 5 % | Target band without humidifier entity, step for −/+ |
 | `icon`, `color` | by type | Icon and accent colour |
 | `max_power` | by type | Gauge maximum (W) |
 | `run_threshold` | 5 W / 15 W (cooling) | Above = running / compressor on |
