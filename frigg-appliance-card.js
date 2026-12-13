@@ -4,7 +4,7 @@
  * cycle-end detection, energy & cost, temperature alarms, daily chart.
  * MIT © muhkuh666 – https://github.com/muhkuh666/Frigg-Appliance-Card
  */
-const FRIGG_VERSION = "1.4.0";
+const FRIGG_VERSION = "1.5.0";
 
 /* Farbschema: auto = HA-Theme, dark/light = fest nur für diese Karte */
 function friggThemeCss(t) {
@@ -267,14 +267,38 @@ class FriggApplianceCard extends HTMLElement {
   }
   _ids() {
     const s = new Set();
-    for (const a of this._config?.appliances || [])
+    for (const a of this._apps())
       for (const k of ["power", "current", "energy", "temperature", "temperature_2", "door", "humidity"]) if (a[k]) s.add(a[k]);
     return [...s];
   }
+  /** appliances with current / voltage / ambient filled in from the power sensor's device */
+  _apps() {
+    const list = this._config?.appliances || [];
+    const E = this._hass?.entities, S = this._hass?.states;
+    if (!E || !S || this._config.auto_detect === false) return list;
+    if (this._appsCache && this._appsCache.E === E && this._appsCache.list === list && this._appsCache.n === Object.keys(S).length) return this._appsCache.out;
+    const byDev = {};
+    for (const [id, e] of Object.entries(E)) if (e?.device_id && id.startsWith("sensor.")) (byDev[e.device_id] ||= []).push(id);
+    const out = list.map((a) => {
+      if (!a.power || a.auto_detect === false) return a;
+      const dev = E[a.power]?.device_id;
+      const sib = (dev && byDev[dev] || []).filter((id) => id !== a.power && S[id] && !E[id]?.hidden && !E[id]?.disabled_by);
+      const find = (pred) => sib.find((id) => pred(S[id].attributes || {}, id));
+      const r = { ...a };
+      if (!r.current) { const x = find((at) => at.unit_of_measurement === "A" || at.device_class === "current"); if (x) r.current = x; }
+      if (!r.voltage) { const x = find((at) => at.unit_of_measurement === "V" || at.device_class === "voltage"); if (x) r.voltage = x; }
+      const probes = [a.temperature, a.temperature_2, a.humidity];
+      if (!r.ambient) { const x = find((at, id) => (at.device_class === "temperature" || at.unit_of_measurement === "°C") && !probes.includes(id)); if (x) r.ambient = x; }
+      return r;
+    });
+    this._appsCache = { E, list, n: Object.keys(S).length, out };
+    return out;
+  }
+
   _ent(x) { return typeof x === "string" ? { entity: x } : x && x.entity ? x : null; }
   _sigIds() {
     const s = new Set(this._ids());
-    for (const a of this._config?.appliances || []) {
+    for (const a of this._apps()) {
       for (const k of ["voltage", "ambient", "switch", "counter", "energy_year", "humidifier", "fan", "tank", "status_entity"]) if (a[k]) s.add(a[k]);
       for (const x of a.toggles || []) { const e = this._ent(x); if (e) s.add(e.entity); }
       for (const x of a.extra_entities || []) { const e = this._ent(x); if (e) s.add(e.entity); }
@@ -569,7 +593,7 @@ class FriggApplianceCard extends HTMLElement {
     if (sig === this._lastSig) return;
     this._lastSig = sig;
     const c = this._config;
-    const apps = c.appliances;
+    const apps = this._apps();
     const data = apps.map((a) => {
       const cfg = this._cfg(a);
       const k = (TYPES[a.type] || TYPES.generic).kind;
@@ -958,7 +982,7 @@ class FriggApplianceCard extends HTMLElement {
     const chip = path.find((el) => el.classList?.contains("done-chip"));
     if (chip) {
       e.stopPropagation();
-      const a = this._config.appliances[Number(chip.dataset.i)];
+      const a = this._apps()[Number(chip.dataset.i)];
       const an = this._analyzeCycle(a, this._cfg(a), Date.now());
       if (an.last?.end) {
         try { localStorage.setItem(this._dismissKey(a), String(an.last.end)); }
@@ -1427,6 +1451,7 @@ class FriggApplianceCardEditor extends HTMLElement {
       finish_delay: ["Fertig nach Pause von", "Done after pause of"], min_run: ["Mindestlaufzeit", "Minimum run time"],
       done_hold: ["„Fertig“ anzeigen für", "Show “done” for"], alarm_delay: ["Alarm nach", "Alarm after"],
       door_delay: ["Türalarm nach", "Door alarm after"],
+      auto_detect: ["Strom/Spannung/Umgebung automatisch von der Steckdose", "Current/voltage/ambient from the plug automatically"],
       humidifier: ["Entfeuchter (humidifier)", "Dehumidifier (humidifier)"], humidity: ["Luftfeuchte-Sensor", "Humidity sensor"],
       fan: ["Lüfter", "Fan"], tank: ["Tank voll (binary_sensor)", "Tank full (binary_sensor)"], status_entity: ["Status-Entität", "Status entity"],
       toggles: ["Schalter / Automationen", "Switches / automations"], hum_min: ["Zielbereich min (ohne Entfeuchter)", "Target min (no humidifier)"],
