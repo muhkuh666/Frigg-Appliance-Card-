@@ -4,7 +4,19 @@
  * cycle-end detection, energy & cost, temperature alarms, daily chart.
  * MIT © muhkuh666 – https://github.com/muhkuh666/Frigg-Appliance-Card
  */
-const FRIGG_VERSION = "1.3.0";
+const FRIGG_VERSION = "1.4.0";
+
+/* Farbschema: auto = HA-Theme, dark/light = fest nur für diese Karte */
+function friggThemeCss(t) {
+  if (t === "dark")
+    return `:host{--primary-text-color:#e6e8eb;--secondary-text-color:#9aa3ad;--card-background-color:#1c2026;--ha-card-background:#1c2026;--divider-color:rgba(255,255,255,.12);--secondary-background-color:#262b33;color-scheme:dark}
+      ha-card{background:#1c2026 !important;color:#e6e8eb}`;
+  if (t === "light")
+    return `:host{--primary-text-color:#1d2229;--secondary-text-color:#6b7480;--card-background-color:#ffffff;--ha-card-background:#ffffff;--divider-color:rgba(0,0,0,.1);--secondary-background-color:#eef0f3;color-scheme:light}
+      ha-card{background:#ffffff !important;color:#1d2229}`;
+  return "";
+}
+
 
 const TYPES = {
   washer: { icon: "mdi:washing-machine", color: "#29b6f6", kind: "cycle", max_power: 2300, run_threshold: 5, finish_delay: 5, min_run: 3, done_hold: 120 },
@@ -566,7 +578,7 @@ class FriggApplianceCard extends HTMLElement {
     const cols = String(c.columns || "auto");
     const gridCols = cols === "auto" ? "repeat(auto-fit, minmax(290px, 1fr))" : `repeat(${Math.max(1, parseInt(cols, 10) || 1)}, minmax(0, 1fr))`;
     const showHeader = c.show_header !== false;
-    this.shadowRoot.innerHTML = `<style>${STYLE}</style>
+    this.shadowRoot.innerHTML = `<style>${STYLE}${friggThemeCss(c.theme)}</style>
       <ha-card class="${c.compact ? "compact" : ""}">
         ${showHeader ? this._header(data) : ""}
         ${apps.length ? `<div class="grid" style="grid-template-columns:${gridCols}">${data.map((d, i) => this._tile(d, i, now)).join("")}</div>`
@@ -1325,6 +1337,7 @@ class FriggApplianceCardEditor extends HTMLElement {
           { name: "show_shelf", selector: { boolean: {} } },
           { name: "compact", selector: { boolean: {} } },
         ] },
+        { name: "theme", selector: { select: { mode: "dropdown", options: [opt("auto", "Automatisch (HA-Theme)", "Automatic (HA theme)"), opt("dark", "Dunkel", "Dark"), opt("light", "Hell", "Light")] } } },
         { name: "currency", selector: { text: {} } },
       ] },
     ];
@@ -1402,7 +1415,7 @@ class FriggApplianceCardEditor extends HTMLElement {
       history_hours: ["Verlauf (Stunden)", "History (hours)"], show_header: ["Kopfzeile", "Header"],
       show_summary: ["Tagessumme im Kopf", "Daily total in header"], show_chart: ["Tagesverlauf", "Daily chart"],
       show_costs: ["Kosten anzeigen", "Show costs"], show_current: ["Stromstärke anzeigen", "Show current"],
-      compact: ["Kompakt", "Compact"], currency: ["Währung", "Currency"],
+      compact: ["Kompakt", "Compact"], theme: ["Farbschema", "Color scheme"], currency: ["Währung", "Currency"],
       name: ["Name", "Name"], type: ["Gerätetyp", "Appliance type"], power: ["Leistung (W) – Pflicht", "Power (W) – required"],
       current: ["Stromstärke (A)", "Current (A)"], energy: ["Energiezähler (kWh, optional)", "Energy meter (kWh, optional)"],
       temperature: ["Temperatursensor", "Temperature sensor"], temp_label: ["Bezeichnung", "Label"],

@@ -68,6 +68,7 @@ appliances:
 | `history_hours` | 24 | History window for chart, averages and projection |
 | `show_header`, `show_summary`, `show_chart`, `show_costs`, `show_current` | true | Toggle parts |
 | `compact` | false | Smaller gauges |
+| `theme` | `auto` | Color scheme: `auto` (follows the HA theme), `dark` or `light` (applies to this card only) |
 | `header_entities` | – | List of entities shown as chips under the title (doors, lights, temperatures) |
 | `show_shelf` | true | Shelf-life rows for temperature probes |
 
