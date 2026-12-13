@@ -1,18 +1,18 @@
 ## 🇬🇧 English
 
-### 🎨 New: color scheme
-- New option `theme`: `auto` (follows the Home Assistant theme, default), `dark` or `light` – applies to this card only
-- Selectable in the visual editor ("Color scheme")
-- Existing configurations look exactly as before
+### 🔌 New: plug details detected automatically
+- Current (A), voltage (V) and ambient temperature are now read automatically from the same device as the power sensor – for every appliance, not only where they were configured by hand
+- Manually configured entities still take precedence; values the plug doesn't provide are simply left out
+- Turn it off with `auto_detect: false` (whole card or single appliance)
 
 ---
 
 ## 🇩🇪 Deutsch
 
-### 🎨 Neu: Farbschema
-- Neue Option `theme`: `auto` (folgt dem Home-Assistant-Theme, Standard), `dark` (dunkel) oder `light` (hell) – gilt nur für diese Karte
-- Im visuellen Editor wählbar („Farbschema“)
-- Bestehende Konfigurationen sehen unverändert aus
+### 🔌 Neu: Steckdosen-Werte automatisch
+- Stromstärke (A), Spannung (V) und Umgebungstemperatur werden jetzt automatisch vom selben Gerät wie der Leistungssensor gelesen – bei allen Geräten, nicht nur dort, wo sie von Hand eingetragen waren
+- Von Hand eingetragene Entitäten haben weiterhin Vorrang; was die Steckdose nicht liefert, wird einfach weggelassen
+- Abschaltbar mit `auto_detect: false` (für die ganze Karte oder ein einzelnes Gerät)
 
 ---
 

@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - frigg-appliance-card.js
+      - .github/release-notes.md
       - .github/workflows/release.yml
   workflow_dispatch:
 permissions:
@@ -54,5 +55,7 @@ jobs:
           else
             gh release upload "${{ steps.v.outputs.tag }}" frigg-appliance-card.js
           fi
+          # Release-Notes immer auf den Stand von .github/release-notes.md bringen
+          gh release edit "${{ steps.v.outputs.tag }}" --notes-file .github/release-notes.md
         env:
           GH_TOKEN: ${{ github.token }}
