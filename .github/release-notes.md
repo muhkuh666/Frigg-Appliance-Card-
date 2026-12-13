@@ -1,19 +1,13 @@
-## 🇬🇧 English
+## 🇬🇧 Frigg Appliance Card v1.6.0 – colour schemes
 
-### 🔌 New: plug details detected automatically
-- Current (A), voltage (V) and ambient temperature are now read automatically from the same device as the power sensor – for every appliance, not only where they were configured by hand
-- Manually configured entities still take precedence; values the plug doesn't provide are simply left out
-- Turn it off with `auto_detect: false` (whole card or single appliance)
+- New colour schemes shared by the whole card family: **Gold, Aurora, Ember, Inferno, Muspelheim, Frost (light), Frost (blue), Midnight (minimal)** – plus, as before, **Automatic (HA theme), Light, Dark**
+- Selectable in the visual editor, applies to this card only
+- Existing configurations look exactly as before
 
----
+## 🇩🇪 Frigg Appliance Card v1.6.0 – Farbschemata
 
-## 🇩🇪 Deutsch
+- Neue Farbschemata für die ganze Kartenfamilie: **Gold, Nordlicht, Glut, Inferno, Muspelheim, Frost (hell), Frost (blau), Midnight (schlicht)** – dazu wie bisher **Automatisch (HA-Theme), Hell, Dunkel**
+- Im visuellen Editor wählbar, gilt nur für diese Karte
+- Bestehende Konfigurationen sehen unverändert aus
 
-### 🔌 Neu: Steckdosen-Werte automatisch
-- Stromstärke (A), Spannung (V) und Umgebungstemperatur werden jetzt automatisch vom selben Gerät wie der Leistungssensor gelesen – bei allen Geräten, nicht nur dort, wo sie von Hand eingetragen waren
-- Von Hand eingetragene Entitäten haben weiterhin Vorrang; was die Steckdose nicht liefert, wird einfach weggelassen
-- Abschaltbar mit `auto_detect: false` (für die ganze Karte oder ein einzelnes Gerät)
-
----
-
-☕ [Buy me a coffee](https://buymeacoffee.com/muhkuh666)
+☕ Gefällt dir die Karte? / Like the card? → [Buy Me a Coffee](https://buymeacoffee.com/muhkuh666)

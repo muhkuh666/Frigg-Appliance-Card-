@@ -4,17 +4,43 @@
  * cycle-end detection, energy & cost, temperature alarms, daily chart.
  * MIT © muhkuh666 – https://github.com/muhkuh666/Frigg-Appliance-Card
  */
-const FRIGG_VERSION = "1.5.0";
+const FRIGG_VERSION = "1.6.0";
 
-/* Farbschema: auto = HA-Theme, dark/light = fest nur für diese Karte */
+/* Farbschemata der Kartenfamilie: auto = HA-Theme, sonst fest nur für diese Karte */
+const FRIGG_FAMILY = {
+  gold: ["radial-gradient(120% 70% at 50% 0%,#3a2410 0%,#1d140c 45%,#120d09 100%)", "#1d140c", "#fff4dc", "rgba(255,236,200,.62)", "rgba(255,200,120,.14)", "#2a1d12", "rgba(255,185,56,.18)", true, "--primary-color:#ffb938;--accent-color:#ff7a2f;"],
+  aurora: ["radial-gradient(120% 70% at 50% 0%,#0d3433 0%,#0a1a22 50%,#070d14 100%)", "#0a1a22", "#e6fff8", "rgba(200,255,240,.6)", "rgba(120,255,220,.13)", "#10262b", "rgba(62,230,176,.2)", true, "--primary-color:#3ee6b0;--accent-color:#3a8dff;"],
+  ember: ["radial-gradient(120% 70% at 50% 0%,#40120b 0%,#1e0b08 48%,#100706 100%)", "#1e0b08", "#ffece4", "rgba(255,220,205,.6)", "rgba(255,120,90,.14)", "#2c120d", "rgba(255,90,54,.2)", true, "--primary-color:#ff5a36;--accent-color:#c2183a;"],
+  inferno: ["radial-gradient(120% 70% at 50% 0%,#3d0a18 0%,#1a040b 48%,#100206 100%)", "#1a040b", "#ffe8ee", "rgba(255,210,222,.6)", "rgba(255,90,120,.14)", "#2a0812", "rgba(255,45,85,.2)", true, "--primary-color:#ff2d55;--accent-color:#ff9f0a;"],
+  muspel: ["radial-gradient(120% 70% at 50% 0%,#33220a 0%,#170f05 48%,#0b0702 100%)", "#170f05", "#fff4dc", "rgba(255,236,200,.6)", "rgba(255,180,60,.14)", "#261a0b", "rgba(255,122,0,.2)", true, "--primary-color:#ff7a00;--accent-color:#ffd60a;"],
+  frost: ["linear-gradient(180deg,#ffffff 0%,#eef5fb 55%,#e3edf6 100%)", "#f4f8fc", "#1b2a38", "rgba(27,42,56,.62)", "rgba(30,80,140,.12)", "#e6eef6", "rgba(47,155,255,.2)", false, "--primary-color:#2f9bff;--accent-color:#6a5cff;"],
+  glacier: ["radial-gradient(120% 70% at 50% 0%,#0c2d47 0%,#06192a 48%,#020a12 100%)", "#06192a", "#e6f6ff", "rgba(200,235,255,.6)", "rgba(80,190,255,.14)", "#0c2438", "rgba(79,195,247,.2)", true, "--primary-color:#4fc3f7;--accent-color:#b3e5fc;"],
+  midnight: ["#15171c", "#15171c", "#e8eaf0", "rgba(232,234,240,.55)", "rgba(255,255,255,.08)", "#1f2229", "rgba(255,255,255,.06)", true, "--primary-color:#f5c542;--accent-color:#e0a92a;"],
+  dark: ["#1c2026", "#1c2026", "#e6e8eb", "#9aa3ad", "rgba(255,255,255,.12)", "#262b33", "rgba(255,255,255,.06)", true, ""],
+  light: ["#ffffff", "#ffffff", "#1d2229", "#6b7480", "rgba(0,0,0,.1)", "#eef0f3", "rgba(0,0,0,.08)", false, ""],
+};
+const FRIGG_THEME_OPTS = [
+  ["auto", "Automatisch (HA-Theme)", "Automatic (HA theme)"],
+  ["light", "Hell", "Light"],
+  ["dark", "Dunkel", "Dark"],
+  ["gold", "Gold", "Gold"],
+  ["aurora", "Nordlicht", "Aurora"],
+  ["ember", "Glut", "Ember"],
+  ["inferno", "Inferno", "Inferno"],
+  ["muspel", "Muspelheim", "Muspelheim"],
+  ["frost", "Frost (hell)", "Frost (light)"],
+  ["glacier", "Frost (blau)", "Frost (blue)"],
+  ["midnight", "Midnight (schlicht)", "Midnight (minimal)"]
+];
+function friggThemeOpts(de) {
+  return FRIGG_THEME_OPTS.map(([value, d, e]) => ({ value, label: de ? d : e }));
+}
 function friggThemeCss(t) {
-  if (t === "dark")
-    return `:host{--primary-text-color:#e6e8eb;--secondary-text-color:#9aa3ad;--card-background-color:#1c2026;--ha-card-background:#1c2026;--divider-color:rgba(255,255,255,.12);--secondary-background-color:#262b33;color-scheme:dark}
-      ha-card{background:#1c2026 !important;color:#e6e8eb}`;
-  if (t === "light")
-    return `:host{--primary-text-color:#1d2229;--secondary-text-color:#6b7480;--card-background-color:#ffffff;--ha-card-background:#ffffff;--divider-color:rgba(0,0,0,.1);--secondary-background-color:#eef0f3;color-scheme:light}
-      ha-card{background:#ffffff !important;color:#1d2229}`;
-  return "";
+  const p = FRIGG_FAMILY[t];
+  if (!p) return "";
+  const [bg, card, fg, mut, line, sec, border, dark, acc] = p;
+  return `:host{--primary-text-color:${fg};--secondary-text-color:${mut};--card-background-color:${card};--ha-card-background:${card};--divider-color:${line};--secondary-background-color:${sec};${acc}color-scheme:${dark ? "dark" : "light"}}
+      ha-card{background:${bg} !important;color:${fg};border:1px solid ${border}}`;
 }
 
 
@@ -1361,7 +1387,7 @@ class FriggApplianceCardEditor extends HTMLElement {
           { name: "show_shelf", selector: { boolean: {} } },
           { name: "compact", selector: { boolean: {} } },
         ] },
-        { name: "theme", selector: { select: { mode: "dropdown", options: [opt("auto", "Automatisch (HA-Theme)", "Automatic (HA theme)"), opt("dark", "Dunkel", "Dark"), opt("light", "Hell", "Light")] } } },
+        { name: "theme", selector: { select: { mode: "dropdown", options: friggThemeOpts(de) } } },
         { name: "currency", selector: { text: {} } },
       ] },
     ];
